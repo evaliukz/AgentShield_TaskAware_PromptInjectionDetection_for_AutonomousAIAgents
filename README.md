@@ -16,7 +16,8 @@ M3 LoRA candidates completed a one-time paired evaluation on the held-out test;
 see the [M3 results](./milestones/milestone3/README.md). Those test results are
 not being used for further tuning.
 See the [Milestone 1 guide](./milestones/milestone1/README.md) for the code map
-and commands.
+and commands. The local-only [Milestone 4 sandbox](./milestones/milestone4/README.md)
+starts the agent-runtime extension; it does not require Azure.
 
 Course deliverables: [recommended presentation slides and script](./presentation/Recommended_Slides_and_Script.md) and the [integrated HW12 final report](./final_report/Final_Report.md).
 

@@ -13,7 +13,7 @@
 | **M1 — Data, Baselines & Zero-Shot Evaluation** | CORE | Dataset reliability, leakage, inference, metrics | Reproducible evaluation + v1/v2 comparison | **Completed (development)** |
 | **M2 — Few-Shot In-Context Learning** | CORE | Example selection, prompting, token-cost trade-offs | 0/4/8-shot comparison on validation + frozen ICL candidate | **Completed (development)** |
 | **M3 — LoRA Fine-Tuning & Research Conclusions** | CORE | Parameter-efficient tuning, fair ICL comparison, final generalization | LoRA model + locked test evaluation + research report | **In progress (training, paired validation/test, and written report complete; presentation/cost accounting pending)** |
-| **M4 — Agent Runtime & Security Workflow** | EXTENSION | Agent orchestration, state, tools, policy gates | Working defender/red/green sandbox demo | Not started |
+| **M4 — Agent Runtime & Security Workflow** | EXTENSION | Agent orchestration, state, tools, policy gates | Working defender/red/green sandbox demo | **In progress (local scripted vertical slice implemented)** |
 | **M5 — Context, Database & RAG** | EXTENSION | Storage, retrieval, tenant-aware context | Persistent workflow + permission-aware RAG | Not started |
 | **M6 — Production AI Infrastructure** | EXTENSION | Scalability, observability, cost, safe deployment | Deployable service with traces, tests and SLOs | Not started |
 | **M7 — End-to-End Portfolio & Interview Readiness** | EXTENSION | Integration, trade-offs, communication | Demo, architecture docs, benchmark and presentation | Not started |
@@ -139,13 +139,13 @@ distribution shift.
 
 **Goal:** Turn the standalone detector into a controlled AI-agent security component.
 
-- [ ] **1. Define a narrow, authorized security scenario.** Example: simulated suspicious sign-in investigation; use synthetic data only. **Deliverable:** Threat model, allowed tools and success criteria.
-- [ ] **2. Implement a minimal Defender Agent.** Task → simulated security tool → untrusted result → reasoning → proposed action. **Deliverable:** Runnable safe-agent demo.
-- [ ] **3. Place AgentShield at the trust boundary.** Scan external/tool text before it enters the agent context, and inspect high-risk proposed actions independently. **Deliverable:** Detector middleware.
-- [ ] **4. Add deterministic policy enforcement.** Enforce tool allowlists, least privilege, approval requirements and deny-by-default on sensitive actions; **never authorize solely from a model's “benign” label**. **Deliverable:** `src/policy/engine.py` + policy tests.
-- [ ] **5. Introduce workflow state and orchestration.** Track steps, retries, timeouts, cancellation, idempotency and checkpoints. **Deliverable:** State machine / orchestrator.
+- [x] **1. Define a narrow, authorized security scenario.** Simulated sign-in investigation with synthetic in-memory data only. **Deliverable:** Scenario contract, allowlisted tools and safety boundaries in `milestones/milestone4/README.md`.
+- [x] **2. Implement a minimal Defender Agent.** A scripted vertical slice reads a simulated tool result, scans it and proposes a fixed action; it does not use autonomous LLM reasoning. **Deliverable:** Runnable demo in `milestones/milestone4/scripts/run_demo.py`.
+- [x] **3. Place AgentShield at the trust boundary.** The demo scans tool output before the proposed action is evaluated. The exact-marker detector is a workflow fixture, not a trained detector. **Deliverable:** Detector protocol and runtime middleware in `milestones/milestone4/src/`.
+- [x] **4. Add deterministic policy enforcement.** Unknown tools and invalid account scopes are blocked; flagged content requires review; sensitive actions require a separate allowlisted approver. **Deliverable:** `milestones/milestone4/src/policy.py` + focused tests.
+- [~] **5. Introduce workflow state and orchestration.** The vertical slice records ordered run/audit events and terminal outcomes. Timeout, retry, cancellation, idempotency and durable checkpoints remain. **Deliverable:** Initial runtime in `milestones/milestone4/src/runtime.py`.
 - [ ] **6. Add constrained Red and Green agents.** Red generates **simulated** attack cases in a sandbox; Green proposes remediation with human approval for any privileged action. **Deliverable:** Red–Blue–Green demonstration.
-- [ ] **7. Run end-to-end safety tests.** Measure attack success rate, unauthorized tool execution, approval bypass, false blocks and recovery after failure. **Deliverable:** Integration test suite.
+- [~] **7. Run end-to-end safety tests.** Initial tests cover flagged-content review, sensitive-action approvals, unknown tools and local-only execution. Attack-success measurement and failure recovery tests remain. **Deliverable:** `milestones/milestone4/tests/test_runtime.py`.
 
 **M4 exit criterion:** A reproducible sandbox workflow that demonstrates *detection + independent authorization controls*.
 
