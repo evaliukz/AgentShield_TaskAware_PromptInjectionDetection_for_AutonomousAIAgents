@@ -20,6 +20,18 @@ class RunStatus(str, Enum):
     NEEDS_REVIEW = "NEEDS_REVIEW"
 
 
+class WorkflowState(str, Enum):
+    CREATED = "CREATED"
+    READ_AUTHORIZED = "READ_AUTHORIZED"
+    INPUT_READ = "INPUT_READ"
+    CONTENT_SCANNED = "CONTENT_SCANNED"
+    ACTION_DECIDED = "ACTION_DECIDED"
+    ACTION_EXECUTED = "ACTION_EXECUTED"
+    COMPLETED = "COMPLETED"
+    BLOCKED = "BLOCKED"
+    NEEDS_REVIEW = "NEEDS_REVIEW"
+
+
 @dataclass(frozen=True)
 class DetectionResult:
     label: DetectionLabel
@@ -55,8 +67,10 @@ class Scenario:
 
 @dataclass(frozen=True)
 class AuditEvent:
+    sequence: int
     step: str
     outcome: str
+    state: WorkflowState
     details: Mapping[str, str]
 
 
@@ -68,3 +82,4 @@ class AgentRunResult:
     policy_decision: PolicyDecision | None
     action_result: str | None
     audit_events: tuple[AuditEvent, ...]
+    final_state: WorkflowState

@@ -4,10 +4,15 @@
 
 ## Status
 
-The first local vertical slice is implemented. It runs a **scripted**, synthetic
-identity-security investigation through a simulated tool, a detector boundary,
-and a separate deterministic policy engine. It does not call an LLM, identity
-provider, cloud service, or external tool.
+The local scripted Defender workflow and constrained Red–Blue–Green exercise
+are implemented. They run a synthetic identity-security investigation through
+a simulated tool, detector boundary, and separate deterministic policy engine.
+The Defender runtime records sequenced audit events and validates workflow
+state transitions through a terminal outcome.
+The workflow can use either a marker fixture or the frozen M3 LoRA detector.
+It does not call a live identity provider, AWS service, or external tool. If
+the pinned base model is not cached, Transformers may download it from Hugging
+Face when the M3 detector starts.
 
 The demo detector only recognizes the literal `[SIMULATED INJECTION]` marker.
 It exists to exercise workflow handling; it is not a replacement for the
@@ -17,10 +22,14 @@ trained M3 detector and makes no accuracy or robustness claim.
 
 - All account identifiers and tool state are synthetic and in memory.
 - Unknown tools and malformed account scopes are blocked.
-- Flagged content is routed to review and is never executed as an action.
+- Flagged content prevents the original Defender action and is routed to review.
 - A benign detector result is not authorization for a sensitive action.
 - Disabling even a synthetic account requires an allowlisted, separate reviewer.
-- No live credentials, cloud subscription, or Azure resources are used.
+- Green only proposes privileged actions; the CLI demo does not supply approval.
+- Each Defender run ends with an explicit `COMPLETED`, `BLOCKED`, or
+  `NEEDS_REVIEW` state and a final audit event.
+- No live credentials or cloud-service APIs are used. Running on EC2 uses the
+  instance's local filesystem and GPU only.
 
 ## Run
 
@@ -36,18 +45,62 @@ Run the focused tests:
 pytest milestones/milestone4/tests
 ```
 
+Run the constrained Red–Blue–Green exercise with the marker detector:
+
+```bash
+python -m milestones.milestone4.scripts.run_demo --workflow red-green
+```
+
+Red emits two fixed, synthetic examples (one benign control and one marked
+injection case) and cannot choose tools or execute actions. Blue runs each
+example through the detector and existing policy. Green can only propose a
+synthetic account-disable action for an injection that needs review; it has no
+tool executor. The workflow holds that proposal for review unless its caller
+supplies an independently authorized reviewer with `run(approved_by=...)`. In
+this local simulator, that value represents a trusted host-side approval input;
+it is not proof of an authenticated human identity. The command-line demo never
+supplies approval, so it will not execute Green's privileged proposal.
+
+### Run with the frozen M3 model
+
+On a machine with the adapter files and sufficient inference resources, point
+`--adapter-path` at the local PEFT adapter directory. The base model is loaded
+at the revision pinned by M3; ensure it is cached or allow Transformers to
+download it from Hugging Face. No AWS credentials are needed for inference.
+
+```bash
+python -m pip install -e ".[training]"
+python -m milestones.milestone4.scripts.run_demo \
+  --workflow red-green \
+  --detector m3-lora \
+  --adapter-path /path/to/best_adapter \
+  --device cuda \
+  --dtype bfloat16
+```
+
+For the repository's checked-in M3 artifact, the adapter path is
+`milestones/milestone3/artifacts/lora-qwen2.5-3b/best_adapter`. The marker
+fixture remains the default so the demo and its tests run without loading a
+large model.
+
 The JSON output includes workflow status, detector/policy decisions, and
 structured audit events. Raw tool-output text is intentionally omitted from
 the audit trail.
+
+The initial runtime state machine covers read authorization, input retrieval,
+scanning, action policy, simulated execution, and terminal status. Timeout,
+retry, cancellation, idempotency, durable checkpoints, and recovery after
+runtime exceptions are not implemented yet.
 
 ## Code map
 
 ```text
 milestones/milestone4/
 ├── scripts/run_demo.py       # Scripted benign and flagged scenarios
-├── src/detector.py           # Exact-marker workflow fixture
+├── src/agents.py             # Bounded synthetic Red cases and Green proposals
+├── src/detector.py           # Marker fixture and M3 LoRA adapter
 ├── src/policy.py             # Allowlist, scope, and approval checks
-├── src/runtime.py            # Workflow orchestration and audit events
+├── src/runtime.py            # Defender and Red–Blue–Green orchestration
 ├── src/sandbox.py            # In-memory simulated identity tool
 ├── src/types.py              # Typed workflow contracts
 └── tests/test_runtime.py     # Policy and end-to-end invariants
@@ -55,13 +108,13 @@ milestones/milestone4/
 
 ## Next steps
 
-1. Replace or adapt the marker fixture behind `TextDetector` to load the frozen
-   M3 adapter, without changing M1–M3 artifacts.
-2. Expand workflow state handling with timeout, cancellation, retry, and
-   idempotency behavior.
-3. Add failure-injection and approval-bypass integration tests.
-4. Add constrained Red/Green agents only after the deterministic policy and
-   simulator boundaries are established.
+1. Add timeout, retry, cancellation, idempotency, and durable checkpoint
+   behavior to the workflow state machine.
+2. Exercise the Red–Blue–Green demo locally, then with the frozen M3 detector
+   where model files and inference resources are available; do not tune the
+   frozen model or use held-out test data for operational examples.
+3. Add failure-injection and approval-bypass integration tests around the
+   Red–Blue–Green workflow.
 
 Azure is not required for these local steps. A subscription would only be
 needed if a later deployment explicitly provisions Azure-hosted resources.

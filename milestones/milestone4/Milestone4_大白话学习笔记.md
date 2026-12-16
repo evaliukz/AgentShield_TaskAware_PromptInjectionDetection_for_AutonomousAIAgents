@@ -17,6 +17,7 @@ Milestone 4 是一个**安全演练小程序**：它假装有个助手在查看�
 - **规则引擎**：像图书馆管理员，检查操作有没有权限。
 - **模拟工具**：像一台玩具机器，只在程序内存里做假操作。
 - **审计记录**：值班日志，记下每一步发生了什么。
+- **工作流状态**：流程现在走到哪一步，例如“读取获准”“内容已检测”或“等待复核”。
 
 最重要的一点：**检测器发现文字“看起来没问题”，也不代表敏感操作就自动获准。** 管理员规则还会单独检查。
 
@@ -29,6 +30,14 @@ python -m milestones.milestone4.scripts.run_demo
 ```
 
 入口文件是 [`scripts/run_demo.py`](./scripts/run_demo.py)。它准备好检测器、规则引擎和模拟工具，再造出两个固定场景，依次交给流程处理。
+
+也可以运行 Red–Blue–Green 演练：
+
+```bash
+python -m milestones.milestone4.scripts.run_demo --workflow red-green
+```
+
+Red 只提供两条固定的合成测试文字，不能选择工具或执行操作；Blue 用检测器和策略规则检查它们；Green 只能提出修复建议。遇到注入时，Green 可以建议停用**模拟账户**，但必须经过单独的授权审批。命令行演示不会提供审批，所以不会执行这个敏感建议。
 
 ## 两个演练场景
 
@@ -77,13 +86,14 @@ python -m milestones.milestone4.scripts.run_demo
 | `REVIEW` | 需要人工检查 |
 | `COMPLETED` | 这次模拟流程正常完成 |
 | `NEEDS_REVIEW` | 流程停下来等待复核 |
-| `audit_events` | 按顺序记录下来的步骤日志 |
+| `audit_events` | 带顺序号和工作流状态的步骤日志 |
 
 注意：这里的 `BENIGN` 不是“现实中绝对安全”的保证，只表示这个简单演示检测器没有找到那串固定文字。
 
 ## 代码地图：每个文件负责什么？
 
 - [`scripts/run_demo.py`](./scripts/run_demo.py)：准备两个演练场景，启动整个程序，并把结果打印成 JSON。
+- [`src/agents.py`](./src/agents.py)：生成有限的合成 Red 案例，并让 Green 产生受约束的建议。
 - [`src/runtime.py`](./src/runtime.py)：像流程主持人一样，安排“先读记录、再检测、再查规则、最后决定”的顺序。
 - [`src/detector.py`](./src/detector.py)：寻找固定的 `[SIMULATED INJECTION]` 文字。
 - [`src/policy.py`](./src/policy.py)：检查工具是否允许、账户是否是模拟账户，以及敏感操作是否要复核。
@@ -99,6 +109,8 @@ python -m milestones.milestone4.scripts.run_demo
 
 - 助手的操作是代码里提前写好的，并不是 AI 自己思考出来的。
 - 账户和工具都是假的，数据只保存在程序内存里。
+- Red 和 Green 都是固定规则的演示代理，不会自主调用语言模型或外部工具。
+- 当前工作流会检查状态转换并记录终态；超时、重试、取消、幂等和持久化检查点仍未实现。
 - 没有连接 Azure、云服务或真实身份系统。
 - 这次演练不能证明系统已经能防住真实世界中的提示注入。
 

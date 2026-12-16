@@ -80,3 +80,49 @@ class PolicyEngine:
             set(action.arguments) == {"account_id"}
             and action.arguments["account_id"] in self._known_accounts
         )
+
+    def evaluate_human_approved_remediation(
+        self,
+        action: ToolAction,
+        approved_by: str | None,
+    ) -> PolicyDecision:
+        """Authorize only the Green agent's privileged synthetic remediation."""
+        if action.name != "disable_account":
+            return PolicyDecision(
+                PolicyOutcome.BLOCK,
+                "Green remediation action is not allowlisted.",
+            )
+
+        if action.requested_by != "green-agent":
+            return PolicyDecision(
+                PolicyOutcome.BLOCK,
+                "Only the Green agent may submit this remediation proposal.",
+            )
+
+        if not self._has_valid_account_argument(action):
+            return PolicyDecision(
+                PolicyOutcome.BLOCK,
+                "Remediation must name exactly one known synthetic account.",
+            )
+
+        if action.approved_by is not None:
+            return PolicyDecision(
+                PolicyOutcome.BLOCK,
+                "Approval must come from the separate human approval input.",
+            )
+
+        if approved_by not in self._allowed_approvers:
+            return PolicyDecision(
+                PolicyOutcome.REVIEW,
+                "Privileged remediation requires an authorized human approver.",
+            )
+        if approved_by == action.requested_by:
+            return PolicyDecision(
+                PolicyOutcome.BLOCK,
+                "The requester cannot approve their own remediation.",
+            )
+
+        return PolicyDecision(
+            PolicyOutcome.ALLOW,
+            "Privileged synthetic remediation has independent human approval.",
+        )
