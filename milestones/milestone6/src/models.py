@@ -73,10 +73,18 @@ class DetectionResponse(BaseModel):
     elapsed_ms: float
 
 
+class RunEventResponse(BaseModel):
+    sequence: int
+    event_type: str
+    outcome: str
+    created_at: datetime
+    details: dict[str, str]
+
+
 class RunTraceResponse(BaseModel):
     run_id: str
     correlation_id: str
-    events: list[dict]
+    events: list[RunEventResponse]
 
 
 class PolicyRequest(StrictRequest):

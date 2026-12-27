@@ -172,7 +172,7 @@ distribution shift.
 
 **Goal:** Make AgentShield measurable, reliable, scalable and safe to operate.
 
-- [ ] **1. Define API contracts and service boundaries.** Detection, policy decision and run-status endpoints; validate inputs and return typed errors. **Deliverable:** API spec / FastAPI service.
+- [x] **1. Define API contracts and service boundaries.** Versioned FastAPI contracts for detection, policy decisions, asynchronous run submission/status/trace/cancellation; strict validation, tenant-derived bearer identity, role checks, correlation IDs, idempotency, and typed safe errors. **Deliverable:** `milestones/milestone6/API.md`, runtime OpenAPI at `/openapi.json`, and `milestones/milestone6/src/api.py`.
 - [ ] **2. Add async processing and backpressure.** Queues/workers, concurrency limits, rate limiting, cancellation and retry policy. **Deliverable:** Load-testable execution path.
 - [ ] **3. Add resilience controls.** Timeouts, bounded retries, idempotency, circuit breaker/fallback, graceful degradation and **safe handling of failed security checks**. **Deliverable:** Failure-injection tests.
 - [ ] **4. Add observability.** Structured logs, metrics, distributed traces and correlation IDs across agent/tool/model/policy steps; redact secrets and sensitive content. **Deliverable:** Trace dashboard + runbook.

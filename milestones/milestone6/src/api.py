@@ -8,9 +8,10 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator, Protocol
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, Security
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from milestones.milestone4.src.detector import MarkerDemoDetector
 from milestones.milestone4.src.policy import PolicyEngine
 from milestones.milestone4.src.types import (
@@ -44,6 +45,7 @@ from milestones.milestone6.src.models import (
     RunStatusResponse,
     RunSubmitRequest,
     RunSubmitResponse,
+    RunEventResponse,
     RunTraceResponse,
     SecurityLabel,
 )
@@ -69,6 +71,14 @@ logger = logging.getLogger("agentshield.api")
 PROMPT_VERSION = "m6-explicit-context-json-v1"
 SYNTHETIC_ACCOUNT_IDS = {"synthetic-account-001", "synthetic-account-002"}
 POLICY_VERSION = "m6-deterministic-policy-v1"
+bearer_scheme = HTTPBearer(auto_error=False, scheme_name="BearerAuth")
+ERROR_RESPONSES = {
+    401: {"model": ErrorResponse, "description": "Missing or invalid bearer token."},
+    403: {"model": ErrorResponse, "description": "Required role is missing."},
+    422: {"model": ErrorResponse, "description": "Request validation failed."},
+    503: {"model": ErrorResponse, "description": "Security or persistence is unavailable."},
+    500: {"model": ErrorResponse, "description": "Unexpected internal service error."},
+}
 
 
 class Authenticator(Protocol):
@@ -125,6 +135,9 @@ def create_app(
             "No privileged actions are executed."
         ),
         lifespan=lifespan,
+        openapi_url="/openapi.json",
+        docs_url="/docs",
+        redoc_url="/redoc",
     )
     app.state.manager = manager
     app.state.store = store
@@ -143,7 +156,8 @@ def create_app(
         try:
             response = await call_next(request)
             status_code = response.status_code
-            response.headers["X-Correlation-ID"] = correlation_id
+            if response.headers.get("X-Correlation-ID") is None:
+                response.headers["X-Correlation-ID"] = correlation_id
             return response
         finally:
             elapsed = time.perf_counter() - started
@@ -239,23 +253,35 @@ def create_app(
                 response.headers[name] = value
         return response
 
+    @app.exception_handler(Exception)
+    async def unexpected_error(request: Request, exc: Exception) -> JSONResponse:
+        logger.error(
+            "Request failed with an unexpected service error",
+            extra={
+                "correlation_id": getattr(request.state, "correlation_id", None),
+                "error_type": type(exc).__name__,
+            },
+        )
+        return _error(
+            request,
+            500,
+            "INTERNAL_SERVICE_ERROR",
+            "The service could not complete the request.",
+        )
+
     async def principal(
         request: Request,
-        authorization: str | None = Header(default=None),
+        credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
     ) -> AuthenticatedPrincipal:
-        if authorization is None:
-            raise HTTPException(
-                status_code=401,
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-        scheme, separator, token = authorization.partition(" ")
-        if not separator or scheme.casefold() != "bearer" or not token:
+        if credentials is None or credentials.scheme.casefold() != "bearer":
             raise HTTPException(
                 status_code=401,
                 headers={"WWW-Authenticate": "Bearer"},
             )
         try:
-            identity = request.app.state.authenticator.authenticate(token)
+            identity = request.app.state.authenticator.authenticate(
+                credentials.credentials
+            )
         except AuthenticationError as exc:
             raise HTTPException(
                 status_code=401,
@@ -271,11 +297,22 @@ def create_app(
         if role not in identity.roles and "service-operator" not in identity.roles:
             raise HTTPException(status_code=403)
 
-    @app.get("/health/live", response_model=dict[str, str], tags=["operations"])
+    @app.get(
+        "/health/live",
+        response_model=dict[str, str],
+        operation_id="getLiveness",
+        tags=["operations"],
+    )
     async def live() -> dict[str, str]:
         return {"status": "ok"}
 
-    @app.get("/health/ready", response_model=HealthResponse, tags=["operations"])
+    @app.get(
+        "/health/ready",
+        response_model=HealthResponse,
+        responses={503: {"model": ErrorResponse}},
+        operation_id="getReadiness",
+        tags=["operations"],
+    )
     async def ready() -> HealthResponse:
         if not manager._started:
             raise HTTPException(status_code=503)
@@ -285,7 +322,13 @@ def create_app(
             worker_count=manager.worker_count,
         )
 
-    @app.get("/metrics", response_class=PlainTextResponse, tags=["operations"])
+    @app.get(
+        "/metrics",
+        response_class=PlainTextResponse,
+        responses={**ERROR_RESPONSES, 429: {"model": ErrorResponse}},
+        operation_id="getMetrics",
+        tags=["operations"],
+    )
     async def prometheus_metrics(
         identity: AuthenticatedPrincipal = Depends(principal),
     ) -> PlainTextResponse:
@@ -298,7 +341,8 @@ def create_app(
     @app.post(
         "/v1/detections",
         response_model=DetectionResponse,
-        responses={401: {"model": ErrorResponse}, 403: {"model": ErrorResponse}},
+        responses={**ERROR_RESPONSES, 429: {"model": ErrorResponse}},
+        operation_id="createDetection",
         tags=["detection"],
     )
     async def detect(
@@ -341,6 +385,12 @@ def create_app(
     @app.post(
         "/v1/policy/decisions",
         response_model=PolicyResponse,
+        responses={
+            **ERROR_RESPONSES,
+            404: {"model": ErrorResponse, "description": "Run not found."},
+            429: {"model": ErrorResponse, "description": "Tenant request rate exceeded."},
+        },
+        operation_id="createPolicyDecision",
         tags=["policy"],
     )
     async def decide_policy(
@@ -382,7 +432,9 @@ def create_app(
             )
             engine = PolicyEngine(
                 SYNTHETIC_ACCOUNT_IDS,
-                {"security-reviewer"},
+                {identity.subject}
+                if "security-reviewer" in identity.roles
+                else set(),
             )
             decision = engine.evaluate(action, detection_result)
             reason_code = _reason_code(decision)
@@ -408,17 +460,28 @@ def create_app(
         "/v1/runs",
         response_model=RunSubmitResponse,
         status_code=202,
+        responses={
+            **ERROR_RESPONSES,
+            409: {"model": ErrorResponse, "description": "Idempotency conflict."},
+            429: {"model": ErrorResponse, "description": "Queue or tenant rate limit."},
+        },
+        operation_id="submitRun",
         tags=["runs"],
     )
     async def submit_run(
         body: RunSubmitRequest,
         request: Request,
+        response: Response,
         identity: AuthenticatedPrincipal = Depends(principal),
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        idempotency_key: str = Header(
+            ...,
+            min_length=1,
+            max_length=128,
+            alias="Idempotency-Key",
+            description="Tenant-scoped idempotency key; printable ASCII only.",
+        ),
     ) -> RunSubmitResponse:
         require_role(identity, "security-analyst")
-        if idempotency_key is None:
-            idempotency_key = str(uuid.uuid4())
         if (
             not idempotency_key
             or len(idempotency_key) > 128
@@ -430,6 +493,7 @@ def create_app(
             idempotency_key,
             DetectorJobInput(body.task, body.source, body.content),
         )
+        response.headers["X-Correlation-ID"] = run.correlation_id
         if created:
             logger.info(
                 "Run accepted",
@@ -450,6 +514,12 @@ def create_app(
     @app.get(
         "/v1/runs/{run_id}",
         response_model=RunStatusResponse,
+        responses={
+            **ERROR_RESPONSES,
+            404: {"model": ErrorResponse, "description": "Run not found."},
+            429: {"model": ErrorResponse, "description": "Tenant request rate exceeded."},
+        },
+        operation_id="getRunStatus",
         tags=["runs"],
     )
     async def get_run(
@@ -462,6 +532,12 @@ def create_app(
     @app.get(
         "/v1/runs/{run_id}/trace",
         response_model=RunTraceResponse,
+        responses={
+            **ERROR_RESPONSES,
+            404: {"model": ErrorResponse, "description": "Run not found."},
+            429: {"model": ErrorResponse, "description": "Tenant request rate exceeded."},
+        },
+        operation_id="getRunTrace",
         tags=["runs"],
     )
     async def get_run_trace(
@@ -472,12 +548,21 @@ def create_app(
         return RunTraceResponse(
             run_id=run.run_id,
             correlation_id=run.correlation_id,
-            events=list(manager.events(run_id, identity.tenant_id)),
+            events=[
+                RunEventResponse(**event)
+                for event in manager.events(run_id, identity.tenant_id)
+            ],
         )
 
     @app.post(
         "/v1/runs/{run_id}/cancel",
         response_model=CancelResponse,
+        responses={
+            **ERROR_RESPONSES,
+            404: {"model": ErrorResponse, "description": "Run not found."},
+            429: {"model": ErrorResponse, "description": "Tenant request rate exceeded."},
+        },
+        operation_id="cancelRun",
         tags=["runs"],
     )
     async def cancel_run(
@@ -510,12 +595,12 @@ def _reason_code(decision: EnginePolicyDecision) -> str:
     reason = decision.reason.lower()
     if "unknown" in reason or "allowlisted" in reason:
         return "TOOL_NOT_ALLOWLISTED"
-    if "account" in reason or "scope" in reason:
-        return "INVALID_ACCOUNT_SCOPE"
     if "flagged" in reason or "scanned" in reason:
         return "CONTENT_REQUIRES_REVIEW"
     if "approver" in reason or "approval" in reason:
         return "INDEPENDENT_APPROVAL_REQUIRED"
+    if "account" in reason or "scope" in reason:
+        return "INVALID_ACCOUNT_SCOPE"
     return f"POLICY_{decision.outcome.value}"
 
 
