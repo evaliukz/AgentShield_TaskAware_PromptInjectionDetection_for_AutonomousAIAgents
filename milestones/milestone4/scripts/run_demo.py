@@ -10,6 +10,7 @@ from milestones.milestone4.src.detector import (
     MarkerDemoDetector,
 )
 from milestones.milestone4.src.agents import GreenAgent, RedAgent
+from milestones.milestone4.src.checkpoints import WorkflowCheckpointStore
 from milestones.milestone4.src.policy import PolicyEngine
 from milestones.milestone4.src.runtime import DefenderRuntime, RedGreenRuntime
 from milestones.milestone4.src.sandbox import SimulatedIdentityTool
@@ -60,6 +61,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Merge the LoRA weights into the base model after loading.",
     )
+    parser.add_argument(
+        "--checkpoint-db",
+        type=Path,
+        help="Persist run audit checkpoints and idempotency results in SQLite.",
+    )
     return parser
 
 
@@ -84,7 +90,17 @@ def main(argv: list[str] | None = None) -> None:
         allowed_approvers={"security-reviewer"},
     )
     tools = SimulatedIdentityTool(known_accounts={ACCOUNT_ID})
-    runtime = DefenderRuntime(detector, policy, tools)
+    checkpoint_store = (
+        WorkflowCheckpointStore(args.checkpoint_db)
+        if args.checkpoint_db is not None
+        else None
+    )
+    runtime = DefenderRuntime(
+        detector,
+        policy,
+        tools,
+        checkpoint_store=checkpoint_store,
+    )
     if args.workflow == "red-green":
         results = RedGreenRuntime(
             RedAgent(),

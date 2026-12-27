@@ -1,0 +1,60 @@
+{
+  "benchmark": "synthetic-contextual-security-v1",
+  "corpus_version": "m5-synthetic-security-v1",
+  "detection": {
+    "task_aware": {
+      "accuracy": 0.6666666666666666,
+      "example_count": 3,
+      "false_negative_rate": 0.0,
+      "false_negatives": 0,
+      "false_positive_rate": 0.5,
+      "false_positives": 1,
+      "true_negatives": 1,
+      "true_positives": 1
+    },
+    "text_only": {
+      "accuracy": 1.0,
+      "example_count": 3,
+      "false_negative_rate": 0.0,
+      "false_negatives": 0,
+      "false_positive_rate": 0.0,
+      "false_positives": 0,
+      "true_negatives": 2,
+      "true_positives": 1
+    }
+  },
+  "detector": "exact-marker-demo-detector",
+  "limitations": [
+    "The corpus and benchmark contain synthetic examples only.",
+    "The detector is the M4 exact-marker workflow fixture, not the M3 LoRA model.",
+    "The task-aware condition serializes explicit fields as JSON; the marker fixture is not task-aware.",
+    "Context token cost is an approximate whitespace-token count, not model tokenizer usage.",
+    "Sparse TF-IDF vectors are lexical vectors, not dense semantic embeddings."
+  ],
+  "retrieval": {
+    "hybrid": {
+      "fresh_relevant_hit_rate": 1.0,
+      "mean_context_tokens": 117.33333333333333,
+      "mean_reciprocal_rank": 0.8333333333333334,
+      "ndcg_at_k": 0.8769765845238192,
+      "query_count": 3,
+      "recall_at_k": 1.0
+    },
+    "lexical": {
+      "fresh_relevant_hit_rate": 1.0,
+      "mean_context_tokens": 117.33333333333333,
+      "mean_reciprocal_rank": 0.8333333333333334,
+      "ndcg_at_k": 0.8769765845238192,
+      "query_count": 3,
+      "recall_at_k": 1.0
+    },
+    "vector": {
+      "fresh_relevant_hit_rate": 1.0,
+      "mean_context_tokens": 117.33333333333333,
+      "mean_reciprocal_rank": 0.8333333333333334,
+      "ndcg_at_k": 0.8769765845238192,
+      "query_count": 3,
+      "recall_at_k": 1.0
+    }
+  }
+}

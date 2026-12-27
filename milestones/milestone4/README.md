@@ -27,7 +27,8 @@ trained M3 detector and makes no accuracy or robustness claim.
 - Disabling even a synthetic account requires an allowlisted, separate reviewer.
 - Green only proposes privileged actions; the CLI demo does not supply approval.
 - Each Defender run ends with an explicit `COMPLETED`, `BLOCKED`, or
-  `NEEDS_REVIEW` state and a final audit event.
+  `NEEDS_REVIEW`, `FAILED`, `CANCELLED`, or `TIMED_OUT` state and a final audit
+  event.
 - No live credentials or cloud-service APIs are used. Running on EC2 uses the
   instance's local filesystem and GPU only.
 
@@ -44,6 +45,22 @@ Run the focused tests:
 ```bash
 pytest milestones/milestone4/tests
 ```
+
+Optionally persist each state/audit checkpoint and completed result to SQLite.
+The scenario ID is the default idempotency key; replaying the same scenario
+returns its recorded result (including failures), while reusing a key for
+different input is rejected. After reconciling a safe pre-action failure, use a
+new idempotency key for a new attempt.
+
+```bash
+python -m milestones.milestone4.scripts.run_demo \
+  --checkpoint-db .local/m4-workflows.sqlite3
+```
+
+For application callers, `DefenderRuntime.run` also accepts
+`timeout_seconds`, a `threading.Event` as `cancellation_event`, bounded
+`max_retries`, and an explicit `idempotency_key`. Only read, detector and policy
+stages are retried; action execution is never retried automatically.
 
 Run the constrained Red–Blue–Green exercise with the marker detector:
 
@@ -87,10 +104,20 @@ The JSON output includes workflow status, detector/policy decisions, and
 structured audit events. Raw tool-output text is intentionally omitted from
 the audit trail.
 
-The initial runtime state machine covers read authorization, input retrieval,
-scanning, action policy, simulated execution, and terminal status. Timeout,
-retry, cancellation, idempotency, durable checkpoints, and recovery after
-runtime exceptions are not implemented yet.
+The timeout is cooperative: synchronous detector/tool calls cannot be forcibly
+interrupted; expiration is observed after a call returns and prevents the next
+stage from starting. An in-flight action is allowed to return so its outcome is
+not falsely reported as cancelled. If execution raises after a side effect may
+have occurred, its outcome is marked `UNKNOWN`, never retried, and must be
+reconciled before a new idempotency key is used.
+
+SQLite checkpoints are opt-in and persist event history and terminal results.
+An unfinished run is never silently replayed: use
+`DefenderRuntime.recover_interrupted_run(key)` after confirming the original
+worker has stopped. If the checkpoint was at/after action authorization, the
+recovered result is `FAILED` with `AmbiguousActionOutcome`; reconcile the
+simulated/external action before starting a new attempt. SQLite here is a
+single-host M4 checkpoint mechanism, not the multi-tenant M5 system of record.
 
 ## Code map
 
@@ -98,6 +125,7 @@ runtime exceptions are not implemented yet.
 milestones/milestone4/
 ├── scripts/run_demo.py       # Scripted benign and flagged scenarios
 ├── src/agents.py             # Bounded synthetic Red cases and Green proposals
+├── src/checkpoints.py        # Optional SQLite run checkpoints and idempotency
 ├── src/detector.py           # Marker fixture and M3 LoRA adapter
 ├── src/policy.py             # Allowlist, scope, and approval checks
 ├── src/runtime.py            # Defender and Red–Blue–Green orchestration
@@ -108,12 +136,10 @@ milestones/milestone4/
 
 ## Next steps
 
-1. Add timeout, retry, cancellation, idempotency, and durable checkpoint
-   behavior to the workflow state machine.
-2. Exercise the Red–Blue–Green demo locally, then with the frozen M3 detector
+1. Exercise the Red–Blue–Green demo locally, then with the frozen M3 detector
    where model files and inference resources are available; do not tune the
    frozen model or use held-out test data for operational examples.
-3. Add failure-injection and approval-bypass integration tests around the
+2. Add failure-injection and approval-bypass integration tests around the
    Red–Blue–Green workflow.
 
 Azure is not required for these local steps. A subscription would only be

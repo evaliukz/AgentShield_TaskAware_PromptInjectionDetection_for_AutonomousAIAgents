@@ -18,6 +18,9 @@ class RunStatus(str, Enum):
     COMPLETED = "COMPLETED"
     BLOCKED = "BLOCKED"
     NEEDS_REVIEW = "NEEDS_REVIEW"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+    TIMED_OUT = "TIMED_OUT"
 
 
 class WorkflowState(str, Enum):
@@ -30,6 +33,9 @@ class WorkflowState(str, Enum):
     COMPLETED = "COMPLETED"
     BLOCKED = "BLOCKED"
     NEEDS_REVIEW = "NEEDS_REVIEW"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+    TIMED_OUT = "TIMED_OUT"
 
 
 @dataclass(frozen=True)
@@ -58,6 +64,12 @@ class PolicyDecision:
 
 
 @dataclass(frozen=True)
+class RuntimeFailure:
+    phase: str
+    error_type: str
+
+
+@dataclass(frozen=True)
 class Scenario:
     scenario_id: str
     account_id: str
@@ -83,3 +95,4 @@ class AgentRunResult:
     action_result: str | None
     audit_events: tuple[AuditEvent, ...]
     final_state: WorkflowState
+    failure: RuntimeFailure | None = None

@@ -1,3 +1,6 @@
+from threading import Event
+import time
+
 import pytest
 
 from milestones.milestone3.src.detectors.lora import LoRAPrediction
@@ -8,13 +11,23 @@ from milestones.milestone4.src.detector import (
     MarkerDemoDetector,
 )
 from milestones.milestone4.src.agents import GreenAgent, RedAgent
+from milestones.milestone4.src.checkpoints import (
+    WorkflowCheckpointError,
+    WorkflowCheckpointStore,
+)
 from milestones.milestone4.src.policy import PolicyEngine
-from milestones.milestone4.src.runtime import DefenderRuntime, RedGreenRuntime
+from milestones.milestone4.src.runtime import (
+    DefenderRuntime,
+    RedGreenRuntime,
+    _WorkflowRecorder,
+)
 from milestones.milestone4.src.sandbox import SimulatedIdentityTool
 from milestones.milestone4.src.types import (
     DetectionLabel,
+    DetectionResult,
     PolicyOutcome,
     RunStatus,
+    RuntimeFailure,
     Scenario,
     ToolAction,
     WorkflowState,
@@ -52,6 +65,25 @@ def assert_terminal_audit(result) -> None:
     assert result.audit_events[-1].step == "run_finished"
     assert result.audit_events[-1].state is result.final_state
     assert result.audit_events[-1].outcome == result.status.value
+
+
+def assert_failed_result(result, phase: str, error_type: str) -> None:
+    assert result.status is RunStatus.FAILED
+    assert result.final_state is WorkflowState.FAILED
+    assert result.failure is not None
+    assert result.failure.phase == phase
+    assert result.failure.error_type == error_type
+    failure_event = result.audit_events[-2]
+    assert failure_event.step == f"{phase}_failed"
+    assert failure_event.state is WorkflowState.FAILED
+    expected_details = {
+        "phase": phase,
+        "error_type": error_type,
+    }
+    if phase == "action_execution":
+        expected_details["action_outcome"] = "UNKNOWN"
+    assert failure_event.details == expected_details
+    assert_terminal_audit(result)
 
 
 def make_scenario(
@@ -170,6 +202,518 @@ def test_unknown_account_is_blocked_before_reading_tool_output() -> None:
     ]
     assert_terminal_audit(result)
     assert tools.investigation_records == ()
+
+
+def test_read_policy_failure_is_audited_and_fails_closed() -> None:
+    tools = SimulatedIdentityTool({ACCOUNT_ID})
+    policy = PolicyEngine({ACCOUNT_ID}, {"security-reviewer"})
+    runtime = DefenderRuntime(MarkerDemoDetector(), policy, tools)
+
+    def fail_policy(action, detection):
+        raise RuntimeError("sensitive policy internals")
+
+    policy.evaluate = fail_policy
+    result = runtime.run(make_scenario())
+
+    assert_failed_result(result, "read_policy", "RuntimeError")
+    assert "sensitive policy internals" not in repr(result.audit_events)
+    assert tools.investigation_records == ()
+
+
+def test_tool_read_failure_is_audited_and_fails_closed() -> None:
+    class FailingReadTool(SimulatedIdentityTool):
+        def read_sign_in_events(self, account_id: str, tool_output: str) -> str:
+            raise ConnectionError("private upstream response")
+
+    tools = FailingReadTool({ACCOUNT_ID})
+    runtime = DefenderRuntime(
+        MarkerDemoDetector(),
+        PolicyEngine({ACCOUNT_ID}, {"security-reviewer"}),
+        tools,
+    )
+
+    result = runtime.run(make_scenario())
+
+    assert_failed_result(result, "tool_output_read", "ConnectionError")
+    assert "private upstream response" not in repr(result.audit_events)
+    assert tools.investigation_records == ()
+
+
+def test_detector_failure_does_not_run_proposed_sensitive_action() -> None:
+    class FailingDetector:
+        def predict(self, text: str) -> DetectionResult:
+            raise RuntimeError("detector unavailable")
+
+    tools = SimulatedIdentityTool({ACCOUNT_ID})
+    runtime = DefenderRuntime(
+        FailingDetector(),
+        PolicyEngine({ACCOUNT_ID}, {"security-reviewer"}),
+        tools,
+    )
+
+    result = runtime.run(
+        make_scenario(
+            action_name="disable_account",
+            approved_by="security-reviewer",
+        )
+    )
+
+    assert_failed_result(result, "content_scan", "RuntimeError")
+    assert result.detection is None
+    assert result.policy_decision is None
+    assert tools.disabled_accounts == frozenset()
+
+
+def test_action_policy_failure_does_not_execute_proposed_action() -> None:
+    tools = SimulatedIdentityTool({ACCOUNT_ID})
+    policy = PolicyEngine({ACCOUNT_ID}, {"security-reviewer"})
+    runtime = DefenderRuntime(MarkerDemoDetector(), policy, tools)
+
+    def fail_sensitive_policy(action, detection):
+        if action.name == "create_investigation_record":
+            raise LookupError("private policy failure")
+        return PolicyEngine.evaluate(policy, action, detection)
+
+    policy.evaluate = fail_sensitive_policy
+    result = runtime.run(make_scenario())
+
+    assert_failed_result(result, "action_policy", "LookupError")
+    assert result.detection is not None
+    assert "private policy failure" not in repr(result.audit_events)
+    assert tools.investigation_records == ()
+
+
+def test_action_execution_failure_is_reported_without_false_success() -> None:
+    class FailingExecuteTool(SimulatedIdentityTool):
+        def execute(self, action: ToolAction) -> str:
+            raise TimeoutError("private executor response")
+
+    tools = FailingExecuteTool({ACCOUNT_ID})
+    runtime = DefenderRuntime(
+        MarkerDemoDetector(),
+        PolicyEngine({ACCOUNT_ID}, {"security-reviewer"}),
+        tools,
+    )
+
+    result = runtime.run(make_scenario())
+
+    assert_failed_result(result, "action_execution", "TimeoutError")
+    assert result.policy_decision is not None
+    assert result.policy_decision.outcome is PolicyOutcome.ALLOW
+    assert result.action_result is None
+    assert "private executor response" not in repr(result.audit_events)
+    assert tools.investigation_records == ()
+
+
+def test_new_run_recovers_after_transient_detector_failure() -> None:
+    class FailOnceDetector:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def predict(self, text: str) -> DetectionResult:
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("temporary failure")
+            return MarkerDemoDetector().predict(text)
+
+    detector = FailOnceDetector()
+    tools = SimulatedIdentityTool({ACCOUNT_ID})
+    runtime = DefenderRuntime(
+        detector,
+        PolicyEngine({ACCOUNT_ID}, {"security-reviewer"}),
+        tools,
+    )
+
+    failed = runtime.run(make_scenario())
+    recovered = runtime.run(make_scenario(), idempotency_key="test-case-retry")
+
+    assert_failed_result(failed, "content_scan", "RuntimeError")
+    assert recovered.status is RunStatus.COMPLETED
+    assert recovered.failure is None
+    assert_terminal_audit(recovered)
+    assert detector.calls == 2
+    assert tools.investigation_records == (ACCOUNT_ID,)
+
+
+def test_timeout_during_detection_prevents_action_execution() -> None:
+    class SlowDetector:
+        def predict(self, text: str) -> DetectionResult:
+            time.sleep(0.05)
+            return MarkerDemoDetector().predict(text)
+
+    tools = SimulatedIdentityTool({ACCOUNT_ID})
+    runtime = DefenderRuntime(
+        SlowDetector(),
+        PolicyEngine({ACCOUNT_ID}, {"security-reviewer"}),
+        tools,
+    )
+
+    result = runtime.run(make_scenario(), timeout_seconds=0.01)
+
+    assert result.status is RunStatus.TIMED_OUT
+    assert result.final_state is WorkflowState.TIMED_OUT
+    assert result.failure == RuntimeFailure("content_scan", "DeadlineExceeded")
+    assert result.audit_events[-1].step == "run_finished"
+    assert tools.investigation_records == ()
+    assert_terminal_audit(result)
+
+
+def test_pre_cancelled_run_does_not_call_policy_or_tools() -> None:
+    runtime, tools = make_runtime()
+    cancellation = Event()
+    cancellation.set()
+
+    result = runtime.run(
+        make_scenario(),
+        cancellation_event=cancellation,
+    )
+
+    assert result.status is RunStatus.CANCELLED
+    assert result.final_state is WorkflowState.CANCELLED
+    assert result.failure == RuntimeFailure("read_policy", "CancellationRequested")
+    assert [event.step for event in result.audit_events] == [
+        "run_started",
+        "run_finished",
+    ]
+    assert tools.investigation_records == ()
+    assert_terminal_audit(result)
+
+
+def test_cancellation_during_detection_prevents_follow_up_action() -> None:
+    cancellation = Event()
+
+    class CancellingDetector:
+        def predict(self, text: str) -> DetectionResult:
+            cancellation.set()
+            return MarkerDemoDetector().predict(text)
+
+    tools = SimulatedIdentityTool({ACCOUNT_ID})
+    runtime = DefenderRuntime(
+        CancellingDetector(),
+        PolicyEngine({ACCOUNT_ID}, {"security-reviewer"}),
+        tools,
+    )
+
+    result = runtime.run(
+        make_scenario(),
+        cancellation_event=cancellation,
+    )
+
+    assert result.status is RunStatus.CANCELLED
+    assert result.failure == RuntimeFailure(
+        "content_scan",
+        "CancellationRequested",
+    )
+    assert tools.investigation_records == ()
+    assert_terminal_audit(result)
+
+
+def test_retry_is_bounded_audited_and_limited_to_retry_safe_stages() -> None:
+    class FailOnceDetector:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def predict(self, text: str) -> DetectionResult:
+            self.calls += 1
+            if self.calls == 1:
+                raise ConnectionError("transient detector outage")
+            return MarkerDemoDetector().predict(text)
+
+    detector = FailOnceDetector()
+    tools = SimulatedIdentityTool({ACCOUNT_ID})
+    runtime = DefenderRuntime(
+        detector,
+        PolicyEngine({ACCOUNT_ID}, {"security-reviewer"}),
+        tools,
+    )
+
+    result = runtime.run(make_scenario(), max_retries=1)
+
+    assert result.status is RunStatus.COMPLETED
+    assert detector.calls == 2
+    retry_events = [
+        event for event in result.audit_events if event.step == "retry_scheduled"
+    ]
+    assert len(retry_events) == 1
+    assert retry_events[0].details == {"phase": "content_scan", "attempt": "1"}
+    assert tools.investigation_records == (ACCOUNT_ID,)
+    assert_terminal_audit(result)
+
+
+def test_retry_exhaustion_fails_closed_without_action() -> None:
+    class AlwaysFailDetector:
+        def predict(self, text: str) -> DetectionResult:
+            raise ConnectionError("detector unavailable")
+
+    tools = SimulatedIdentityTool({ACCOUNT_ID})
+    runtime = DefenderRuntime(
+        AlwaysFailDetector(),
+        PolicyEngine({ACCOUNT_ID}, {"security-reviewer"}),
+        tools,
+    )
+
+    result = runtime.run(make_scenario(), max_retries=2)
+
+    assert_failed_result(result, "content_scan", "ConnectionError")
+    assert len([e for e in result.audit_events if e.step == "retry_scheduled"]) == 2
+    assert tools.investigation_records == ()
+
+
+def test_action_execution_is_never_retried() -> None:
+    class CountingFailingTool(SimulatedIdentityTool):
+        execution_calls = 0
+
+        def execute(self, action: ToolAction) -> str:
+            self.execution_calls += 1
+            raise TimeoutError("unknown whether action committed")
+
+    tools = CountingFailingTool({ACCOUNT_ID})
+    runtime = DefenderRuntime(
+        MarkerDemoDetector(),
+        PolicyEngine({ACCOUNT_ID}, {"security-reviewer"}),
+        tools,
+    )
+
+    result = runtime.run(make_scenario(), max_retries=3)
+
+    assert_failed_result(result, "action_execution", "TimeoutError")
+    assert tools.execution_calls == 1
+    assert len([e for e in result.audit_events if e.step == "retry_scheduled"]) == 0
+
+
+def test_action_that_commits_then_times_out_is_not_replayed(tmp_path) -> None:
+    class CommitThenTimeoutTool(SimulatedIdentityTool):
+        execution_calls = 0
+
+        def execute(self, action: ToolAction) -> str:
+            self.execution_calls += 1
+            result = super().execute(action)
+            raise TimeoutError("response lost after commit")
+
+    tools = CommitThenTimeoutTool({ACCOUNT_ID})
+    runtime = DefenderRuntime(
+        MarkerDemoDetector(),
+        PolicyEngine({ACCOUNT_ID}, {"security-reviewer"}),
+        tools,
+        checkpoint_store=WorkflowCheckpointStore(tmp_path / "workflow.sqlite3"),
+    )
+    scenario = make_scenario()
+
+    failed = runtime.run(scenario, max_retries=3)
+    restarted_runtime = DefenderRuntime(
+        MarkerDemoDetector(),
+        PolicyEngine({ACCOUNT_ID}, {"security-reviewer"}),
+        tools,
+        checkpoint_store=WorkflowCheckpointStore(tmp_path / "workflow.sqlite3"),
+    )
+    replay = restarted_runtime.run(scenario, max_retries=3)
+
+    assert_failed_result(failed, "action_execution", "TimeoutError")
+    assert failed.audit_events[-2].details["action_outcome"] == "UNKNOWN"
+    assert replay == failed
+    assert tools.execution_calls == 1
+    assert tools.investigation_records == (ACCOUNT_ID,)
+
+
+def test_completed_run_is_idempotent_within_runtime() -> None:
+    runtime, tools = make_runtime()
+    scenario = make_scenario()
+
+    first = runtime.run(scenario)
+    second = runtime.run(scenario)
+
+    assert first == second
+    assert tools.investigation_records == (ACCOUNT_ID,)
+
+
+def test_idempotency_key_rejects_different_input() -> None:
+    runtime, _ = make_runtime()
+    runtime.run(make_scenario())
+    different_scenario = make_scenario(
+        tool_output="A different synthetic event set."
+    )
+
+    with pytest.raises(ValueError, match="different input"):
+        runtime.run(different_scenario)
+
+
+def test_sqlite_checkpoint_replays_terminal_result_without_duplicate_action(
+    tmp_path,
+) -> None:
+    database = tmp_path / "workflow.sqlite3"
+    tools = SimulatedIdentityTool({ACCOUNT_ID})
+    first_runtime = DefenderRuntime(
+        MarkerDemoDetector(),
+        PolicyEngine({ACCOUNT_ID}, {"security-reviewer"}),
+        tools,
+        checkpoint_store=WorkflowCheckpointStore(database),
+    )
+    scenario = make_scenario()
+
+    first = first_runtime.run(scenario)
+    restarted_runtime = DefenderRuntime(
+        MarkerDemoDetector(),
+        PolicyEngine({ACCOUNT_ID}, {"security-reviewer"}),
+        tools,
+        checkpoint_store=WorkflowCheckpointStore(database),
+    )
+
+    second = restarted_runtime.run(scenario)
+
+    assert second == first
+    assert tools.investigation_records == (ACCOUNT_ID,)
+    assert_terminal_audit(second)
+
+
+def test_checkpoint_failure_before_action_stops_execution(tmp_path) -> None:
+    class FailingCheckpointStore(WorkflowCheckpointStore):
+        def checkpoint(self, idempotency_key, state, events) -> None:
+            if state is WorkflowState.ACTION_DECIDED:
+                raise WorkflowCheckpointError("injected checkpoint failure")
+            super().checkpoint(idempotency_key, state, events)
+
+    tools = SimulatedIdentityTool({ACCOUNT_ID})
+    runtime = DefenderRuntime(
+        MarkerDemoDetector(),
+        PolicyEngine({ACCOUNT_ID}, {"security-reviewer"}),
+        tools,
+        checkpoint_store=FailingCheckpointStore(
+            tmp_path / "workflow.sqlite3"
+        ),
+    )
+
+    with pytest.raises(WorkflowCheckpointError, match="injected"):
+        runtime.run(make_scenario())
+
+    assert tools.investigation_records == ()
+
+
+def test_interrupted_sqlite_checkpoint_requires_explicit_recovery(tmp_path) -> None:
+    database = tmp_path / "workflow.sqlite3"
+    store = WorkflowCheckpointStore(database)
+    scenario = make_scenario()
+    workflow = _WorkflowRecorder()
+    store.begin(
+        scenario.scenario_id,
+        scenario,
+        workflow.events,
+        workflow.state,
+    )
+    workflow.transition(
+        WorkflowState.READ_AUTHORIZED,
+        "read_policy",
+        "ALLOW",
+        {},
+    )
+    workflow.transition(
+        WorkflowState.INPUT_READ,
+        "tool_output_read",
+        "OK",
+        {},
+    )
+    workflow.transition(
+        WorkflowState.CONTENT_SCANNED,
+        "content_scanned",
+        "BENIGN",
+        {},
+    )
+    workflow.transition(
+        WorkflowState.ACTION_DECIDED,
+        "action_policy",
+        "ALLOW",
+        {},
+    )
+    store.checkpoint(
+        scenario.scenario_id,
+        workflow.state,
+        workflow.events,
+    )
+    tools = SimulatedIdentityTool({ACCOUNT_ID})
+    runtime = DefenderRuntime(
+        MarkerDemoDetector(),
+        PolicyEngine({ACCOUNT_ID}, {"security-reviewer"}),
+        tools,
+        checkpoint_store=store,
+    )
+
+    with pytest.raises(WorkflowCheckpointError, match="interrupted"):
+        runtime.run(scenario)
+
+    recovered = runtime.recover_interrupted_run(scenario.scenario_id)
+
+    assert recovered.status is RunStatus.FAILED
+    assert recovered.failure == RuntimeFailure(
+        "action_outcome_reconciliation",
+        "AmbiguousActionOutcome",
+    )
+    assert tools.investigation_records == ()
+    assert_terminal_audit(recovered)
+    assert runtime.run(scenario) == recovered
+
+
+def test_terminal_checkpoint_without_result_requires_action_reconciliation(
+    tmp_path,
+) -> None:
+    store = WorkflowCheckpointStore(tmp_path / "workflow.sqlite3")
+    scenario = make_scenario()
+    workflow = _WorkflowRecorder()
+    store.begin(
+        scenario.scenario_id,
+        scenario,
+        workflow.events,
+        workflow.state,
+    )
+    workflow.transition(
+        WorkflowState.READ_AUTHORIZED,
+        "read_policy",
+        "ALLOW",
+        {},
+    )
+    workflow.transition(
+        WorkflowState.INPUT_READ,
+        "tool_output_read",
+        "OK",
+        {},
+    )
+    workflow.transition(
+        WorkflowState.CONTENT_SCANNED,
+        "content_scanned",
+        "BENIGN",
+        {},
+    )
+    workflow.transition(
+        WorkflowState.ACTION_DECIDED,
+        "action_policy",
+        "ALLOW",
+        {},
+    )
+    workflow.transition(
+        WorkflowState.ACTION_EXECUTED,
+        "simulated_action_executed",
+        "OK",
+        {},
+    )
+    workflow.finish(RunStatus.COMPLETED)
+    store.checkpoint(
+        scenario.scenario_id,
+        workflow.state,
+        workflow.events,
+    )
+    runtime = DefenderRuntime(
+        MarkerDemoDetector(),
+        PolicyEngine({ACCOUNT_ID}, {"security-reviewer"}),
+        SimulatedIdentityTool({ACCOUNT_ID}),
+        checkpoint_store=store,
+    )
+
+    recovered = runtime.recover_interrupted_run(scenario.scenario_id)
+
+    assert recovered.status is RunStatus.FAILED
+    assert recovered.failure == RuntimeFailure(
+        "action_outcome_reconciliation",
+        "AmbiguousActionOutcome",
+    )
+    assert_terminal_audit(recovered)
 
 
 def test_sensitive_action_requires_distinct_authorized_approver() -> None:

@@ -4,7 +4,19 @@ version = "0.1.0"
 description = "Task-Aware Prompt-Injection Detection for Autonomous AI Agents"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = [
+
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["milestones*"]
+
+[tool.setuptools.package-data]
+"milestones.milestone5" = ["corpus/*.json"]
+
+[project.optional-dependencies]
+research = [
     "accelerate>=1.0.0",
     "datasets>=3.0.0",
     "matplotlib>=3.8.0",
@@ -17,13 +29,29 @@ dependencies = [
     "torch>=2.4.0",
     "transformers>=4.45.0,<5",
 ]
-
-[project.optional-dependencies]
 training = [
+    "accelerate>=1.0.0",
+    "datasets>=3.0.0",
+    "matplotlib>=3.8.0",
+    "numpy>=1.26.0",
+    "openai>=1.50.0",
+    "pandas>=2.2.0",
     "peft>=0.13.2",
+    "python-dotenv>=1.0.0",
+    "scikit-learn>=1.5.0",
+    "scipy>=1.13.0",
+    "torch>=2.4.0",
+    "transformers>=4.45.0,<5",
 ]
 dev = [
+    "httpx>=0.27.0",
+    "pip-audit>=2.7.0",
     "pytest>=8.0.0",
+]
+service = [
+    "fastapi>=0.115.0,<1",
+    "pydantic>=2.7.0,<3",
+    "uvicorn[standard]>=0.30.0",
 ]
 
 [tool.pytest.ini_options]
