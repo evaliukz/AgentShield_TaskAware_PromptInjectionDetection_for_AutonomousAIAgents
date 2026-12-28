@@ -3,10 +3,10 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import logging
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Protocol
 
 from milestones.milestone4.src.detector import MarkerDemoDetector
@@ -16,11 +16,7 @@ from milestones.milestone5.src.types import DetectionContext, Task
 from milestones.milestone6.src.controls import CircuitBreaker
 from milestones.milestone6.src.models import RunStatus, SecurityLabel
 from milestones.milestone6.src.observability import ServiceMetrics, trace_span
-from milestones.milestone6.src.store import (
-    IdempotencyConflict,
-    SQLiteServiceStore,
-    StoredRun,
-)
+from milestones.milestone6.src.store import SQLiteServiceStore, StoredRun
 
 logger = logging.getLogger("agentshield.service")
 
@@ -78,7 +74,13 @@ class AsyncRunManager:
     ) -> None:
         if queue_capacity < 1 or worker_count < 1:
             raise ValueError("Queue capacity and worker count must be positive.")
-        if detector_timeout_seconds <= 0 or detector_retries < 0:
+        if (
+            isinstance(detector_timeout_seconds, bool)
+            or not math.isfinite(detector_timeout_seconds)
+            or detector_timeout_seconds <= 0
+            or isinstance(detector_retries, bool)
+            or detector_retries < 0
+        ):
             raise ValueError("Detector timeout must be positive and retries non-negative.")
         self.store = store
         self.detector = detector or MarkerDemoDetector()
@@ -182,6 +184,8 @@ class AsyncRunManager:
         idempotency_key: str,
         payload: DetectorJobInput,
     ) -> tuple[StoredRun, bool]:
+        if not self._started:
+            raise RuntimeError("Run manager is not started.")
         existing = self.store.find_idempotent(
             tenant_id=tenant_id,
             idempotency_key=idempotency_key,
@@ -417,6 +421,8 @@ class AsyncRunManager:
                         "elapsed_ms": f"{(time.perf_counter() - started) * 1000:.3f}",
                     },
                 )
+                # The synchronous call is still running in its thread; do not
+                # retry and multiply load while the timed-out call holds a slot.
                 return None
             except Exception as exc:
                 self.circuit.record_failure()

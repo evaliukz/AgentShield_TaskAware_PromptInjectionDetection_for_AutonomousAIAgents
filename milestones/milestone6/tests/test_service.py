@@ -384,6 +384,217 @@ def test_queue_backpressure_rejects_without_creating_unqueued_run(
         assert second_result["status"] == "COMPLETED"
 
 
+def test_worker_count_bounds_detector_concurrency(tmp_path: Path) -> None:
+    lock = threading.Lock()
+    entered = threading.Event()
+    release = threading.Event()
+    active = 0
+    peak_active = 0
+    calls = 0
+
+    class CountingBlockingDetector:
+        name = "counting-blocking-detector"
+
+        def predict(self, text: str) -> DetectionResult:
+            nonlocal active, peak_active, calls
+            with lock:
+                active += 1
+                calls += 1
+                peak_active = max(peak_active, active)
+                if active == 2:
+                    entered.set()
+            release.wait(timeout=2)
+            try:
+                return MarkerDemoDetector().predict(text)
+            finally:
+                with lock:
+                    active -= 1
+
+    app = create_app(
+        database_path=tmp_path / "concurrency.sqlite3",
+        detector=CountingBlockingDetector(),
+        authenticator=TOKENS,
+        queue_capacity=4,
+        worker_count=2,
+        detector_timeout_seconds=3.0,
+        detector_retries=0,
+    )
+    with TestClient(app) as client:
+        try:
+            responses = [
+                client.post(
+                    "/v1/runs",
+                    headers=_headers(idempotency_key=f"concurrency-{index}"),
+                    json=_body(),
+                )
+                for index in range(6)
+            ]
+            assert all(response.status_code == 202 for response in responses)
+            assert entered.wait(timeout=1)
+            assert peak_active == 2
+            rejected = client.post(
+                "/v1/runs",
+                headers=_headers(idempotency_key="concurrency-overflow"),
+                json=_body(),
+            )
+            assert rejected.status_code == 429
+            assert client.get("/health/ready").json()["queue_depth"] <= 4
+        finally:
+            release.set()
+        terminal = [
+            _wait_for_terminal(client, response.json()["run_id"])
+            for response in responses
+        ]
+
+    assert peak_active == 2
+    assert calls == 6
+    assert all(result["status"] == "COMPLETED" for result in terminal)
+
+
+def test_queued_run_can_be_cancelled_before_detector_execution(tmp_path: Path) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    detector_calls = 0
+
+    class BlockingDetector:
+        name = "queued-cancel-detector"
+
+        def predict(self, text: str) -> DetectionResult:
+            nonlocal detector_calls
+            detector_calls += 1
+            entered.set()
+            release.wait(timeout=2)
+            return MarkerDemoDetector().predict(text)
+
+    app = create_app(
+        database_path=tmp_path / "queued-cancel.sqlite3",
+        detector=BlockingDetector(),
+        authenticator=TOKENS,
+        queue_capacity=1,
+        worker_count=1,
+        detector_timeout_seconds=3.0,
+        detector_retries=0,
+    )
+    with TestClient(app) as client:
+        try:
+            active = client.post(
+                "/v1/runs",
+                headers=_headers(idempotency_key="cancel-active"),
+                json=_body(),
+            )
+            assert active.status_code == 202
+            assert entered.wait(timeout=1)
+            queued = client.post(
+                "/v1/runs",
+                headers=_headers(idempotency_key="cancel-queued"),
+                json=_body(),
+            )
+            assert queued.status_code == 202
+            cancelled = client.post(
+                f"/v1/runs/{queued.json()['run_id']}/cancel",
+                headers=_headers(),
+            )
+            assert cancelled.status_code == 200
+            assert cancelled.json()["status"] == "CANCELLED"
+        finally:
+            release.set()
+        active_status = _wait_for_terminal(client, active.json()["run_id"])
+        queued_status = _wait_for_terminal(client, queued.json()["run_id"])
+
+    assert active_status["status"] == "COMPLETED"
+    assert queued_status["status"] == "CANCELLED"
+    assert detector_calls == 1
+
+
+def test_running_cancellation_is_cooperative_and_terminal(tmp_path: Path) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingDetector:
+        name = "running-cancel-detector"
+
+        def predict(self, text: str) -> DetectionResult:
+            entered.set()
+            release.wait(timeout=2)
+            return MarkerDemoDetector().predict(text)
+
+    app = create_app(
+        database_path=tmp_path / "running-cancel.sqlite3",
+        detector=BlockingDetector(),
+        authenticator=TOKENS,
+        worker_count=1,
+        detector_timeout_seconds=3.0,
+        detector_retries=0,
+    )
+    with TestClient(app) as client:
+        try:
+            accepted = client.post(
+                "/v1/runs",
+                headers=_headers(idempotency_key="cancel-running"),
+                json=_body(),
+            )
+            assert accepted.status_code == 202
+            assert entered.wait(timeout=1)
+            running = client.get(
+                f"/v1/runs/{accepted.json()['run_id']}",
+                headers=_headers(),
+            )
+            assert running.json()["status"] == "RUNNING"
+            cancelled = client.post(
+                f"/v1/runs/{accepted.json()['run_id']}/cancel",
+                headers=_headers(),
+            )
+            assert cancelled.status_code == 200
+            assert cancelled.json()["status"] == "RUNNING"
+        finally:
+            release.set()
+        result = _wait_for_terminal(client, accepted.json()["run_id"])
+
+    assert result["status"] == "CANCELLED"
+    assert result["error_code"] == "CANCELLED_BY_CALLER"
+
+
+def test_transient_detector_failure_uses_bounded_retry(tmp_path: Path) -> None:
+    class RetryOnceDetector:
+        name = "retry-once-detector"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def predict(self, text: str) -> DetectionResult:
+            self.calls += 1
+            if self.calls == 1:
+                raise ConnectionError("synthetic transient detector failure")
+            return MarkerDemoDetector().predict(text)
+
+    detector = RetryOnceDetector()
+    app = create_app(
+        database_path=tmp_path / "retry.sqlite3",
+        detector=detector,
+        authenticator=TOKENS,
+        detector_retries=1,
+    )
+    with TestClient(app) as client:
+        accepted = client.post(
+            "/v1/runs",
+            headers=_headers(idempotency_key="retry-once"),
+            json=_body(),
+        )
+        result = _wait_for_terminal(client, accepted.json()["run_id"])
+        trace = client.get(
+            f"/v1/runs/{accepted.json()['run_id']}/trace",
+            headers=_headers(),
+        )
+
+    assert result["status"] == "COMPLETED"
+    assert detector.calls == 2
+    assert [
+        event["details"]["attempt"]
+        for event in trace.json()["events"]
+        if event["event_type"] == "detection_started"
+    ] == ["1", "2"]
+
+
 def test_rate_limit_and_metrics_are_bounded_and_protected(tmp_path: Path) -> None:
     app = create_app(
         database_path=tmp_path / "metrics.sqlite3",

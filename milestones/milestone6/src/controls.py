@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import time
+import threading
 from collections import deque
 from dataclasses import dataclass
+from math import isfinite
 
 
 class RateLimitExceeded(Exception):
@@ -15,20 +17,29 @@ class TenantRateLimiter:
     """Process-local sliding-window request limiter keyed by authenticated tenant."""
 
     def __init__(self, requests_per_window: int, window_seconds: float) -> None:
-        if requests_per_window < 1 or window_seconds <= 0:
+        if (
+            isinstance(requests_per_window, bool)
+            or requests_per_window < 1
+            or not isfinite(window_seconds)
+            or window_seconds <= 0
+        ):
             raise ValueError("Rate limit and window must be positive.")
         self._limit = requests_per_window
         self._window = window_seconds
         self._requests: dict[str, deque[float]] = {}
+        self._lock = threading.Lock()
 
     def check(self, tenant_id: str) -> None:
-        now = time.monotonic()
-        requests = self._requests.setdefault(tenant_id, deque())
-        while requests and now - requests[0] >= self._window:
-            requests.popleft()
-        if len(requests) >= self._limit:
-            raise RateLimitExceeded(self._window - (now - requests[0]))
-        requests.append(now)
+        if not tenant_id.strip():
+            raise ValueError("Tenant ID must not be empty.")
+        with self._lock:
+            now = time.monotonic()
+            requests = self._requests.setdefault(tenant_id, deque())
+            while requests and now - requests[0] >= self._window:
+                requests.popleft()
+            if len(requests) >= self._limit:
+                raise RateLimitExceeded(self._window - (now - requests[0]))
+            requests.append(now)
 
 
 @dataclass
