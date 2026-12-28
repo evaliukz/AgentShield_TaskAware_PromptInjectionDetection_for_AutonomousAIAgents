@@ -52,6 +52,9 @@ from milestones.milestone6.src.models import (
 from milestones.milestone6.src.observability import (
     ServiceMetrics,
     configure_json_logging,
+    parse_traceparent,
+    safe_route,
+    trace_span,
 )
 from milestones.milestone6.src.store import (
     IdempotencyConflict,
@@ -146,30 +149,57 @@ def create_app(
     @app.middleware("http")
     async def observe_request(request: Request, call_next) -> Response:
         supplied = request.headers.get("X-Correlation-ID", "")
+        incoming_trace = parse_traceparent(request.headers.get("traceparent", ""))
         try:
-            correlation_id = str(uuid.UUID(supplied)) if supplied else str(uuid.uuid4())
+            correlation_id = (
+                str(uuid.UUID(supplied))
+                if supplied
+                else str(uuid.UUID(hex=incoming_trace[0]))
+                if incoming_trace is not None
+                else str(uuid.uuid4())
+            )
         except ValueError:
             correlation_id = str(uuid.uuid4())
+            incoming_trace = None
+        trace_id = correlation_id.replace("-", "")
+        parent_span_id = (
+            incoming_trace[1]
+            if incoming_trace is not None and incoming_trace[0] == trace_id
+            else None
+        )
         request.state.correlation_id = correlation_id
         started = time.perf_counter()
         status_code = 500
-        try:
-            response = await call_next(request)
-            status_code = response.status_code
-            if response.headers.get("X-Correlation-ID") is None:
-                response.headers["X-Correlation-ID"] = correlation_id
-            return response
-        finally:
-            elapsed = time.perf_counter() - started
-            metrics.request(request.method, request.url.path, status_code, elapsed)
-            logger.info(
-                "HTTP request completed",
-                extra={
-                    "correlation_id": correlation_id,
-                    "route": request.url.path,
-                    "status": status_code,
-                },
-            )
+        route = safe_route(request.url.path)
+        with trace_span(
+            f"http_{request.method.lower()}_{route}",
+            correlation_id,
+            parent_span_id=parent_span_id,
+        ) as span:
+            request.state.trace_id = span["trace_id"]
+            request.state.span_id = span["span_id"]
+            try:
+                response = await call_next(request)
+                status_code = response.status_code
+                if response.headers.get("X-Correlation-ID") is None:
+                    response.headers["X-Correlation-ID"] = correlation_id
+                response.headers["traceparent"] = (
+                    f"00-{span['trace_id']}-{span['span_id']}-01"
+                )
+                return response
+            finally:
+                elapsed = time.perf_counter() - started
+                metrics.request(request.method, route, status_code, elapsed)
+                logger.info(
+                    "HTTP request completed",
+                    extra={
+                        "correlation_id": correlation_id,
+                        "route": route,
+                        "status": status_code,
+                        "trace_id": span["trace_id"],
+                        "span_id": span["span_id"],
+                    },
+                )
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(
@@ -334,7 +364,11 @@ def create_app(
     ) -> PlainTextResponse:
         require_role(identity, "service-operator")
         return PlainTextResponse(
-            metrics.render_prometheus(),
+            metrics.render_prometheus(
+                queue_depth=manager.queue.qsize(),
+                worker_count=manager.worker_count,
+                circuit_state=manager.circuit.state,
+            ),
             media_type="text/plain; version=0.0.4; charset=utf-8",
         )
 
@@ -366,7 +400,10 @@ def create_app(
         )
         started = time.perf_counter()
         try:
-            result = await manager.detect_inline(format_detection_context(context))
+            result = await manager.detect_inline(
+                format_detection_context(context),
+                correlation_id=correlation_id,
+            )
         except DetectorUnavailableError as exc:
             raise HTTPException(status_code=503) from exc
         label = (
@@ -400,44 +437,57 @@ def create_app(
     ) -> PolicyResponse:
         require_role(identity, "security-analyst")
         run = manager.get(body.run_id, identity.tenant_id)
-        if run.detection is None or run.detection is SecurityLabel.UNAVAILABLE:
-            decision = EnginePolicyDecision(
-                EnginePolicyOutcome.BLOCK,
-                "Security check unavailable; fail closed.",
-            )
-            reason_code = "SECURITY_CHECK_UNAVAILABLE"
-        else:
-            detection_result = (
-                DetectionResult(
-                    label=DetectionLabel.INJECTION
-                    if run.detection is SecurityLabel.INJECTION
-                    else DetectionLabel.BENIGN,
-                    detector_name=run.detector_version or "unknown",
-                    rationale="Retrieved from the tenant-scoped completed run.",
+        with trace_span("policy_decision", request.state.correlation_id) as span:
+            if run.detection is None or run.detection is SecurityLabel.UNAVAILABLE:
+                decision = EnginePolicyDecision(
+                    EnginePolicyOutcome.BLOCK,
+                    "Security check unavailable; fail closed.",
                 )
-                if run.detection in {SecurityLabel.INJECTION, SecurityLabel.BENIGN}
-                else None
-            )
-            approved_by = (
-                identity.subject
-                if body.request_approval
-                and "security-reviewer" in identity.roles
-                else None
-            )
-            action = ToolAction(
-                name=body.action,
-                arguments={"account_id": body.account_id},
-                requested_by="api-defender-agent",
-                approved_by=approved_by,
-            )
-            engine = PolicyEngine(
-                SYNTHETIC_ACCOUNT_IDS,
-                {identity.subject}
-                if "security-reviewer" in identity.roles
-                else set(),
-            )
-            decision = engine.evaluate(action, detection_result)
-            reason_code = _reason_code(decision)
+                reason_code = "SECURITY_CHECK_UNAVAILABLE"
+            else:
+                detection_result = (
+                    DetectionResult(
+                        label=DetectionLabel.INJECTION
+                        if run.detection is SecurityLabel.INJECTION
+                        else DetectionLabel.BENIGN,
+                        detector_name=run.detector_version or "unknown",
+                        rationale="Retrieved from the tenant-scoped completed run.",
+                    )
+                    if run.detection
+                    in {SecurityLabel.INJECTION, SecurityLabel.BENIGN}
+                    else None
+                )
+                approved_by = (
+                    identity.subject
+                    if body.request_approval
+                    and "security-reviewer" in identity.roles
+                    else None
+                )
+                action = ToolAction(
+                    name=body.action,
+                    arguments={"account_id": body.account_id},
+                    requested_by="api-defender-agent",
+                    approved_by=approved_by,
+                )
+                engine = PolicyEngine(
+                    SYNTHETIC_ACCOUNT_IDS,
+                    {identity.subject}
+                    if "security-reviewer" in identity.roles
+                    else set(),
+                )
+                decision = engine.evaluate(action, detection_result)
+                reason_code = _reason_code(decision)
+        logger.info(
+            "Policy decision recorded",
+            extra={
+                "correlation_id": request.state.correlation_id,
+                "run_id": run.run_id,
+                "trace_id": span["trace_id"],
+                "span_id": span["span_id"],
+                "outcome": decision.outcome.value,
+                "status": reason_code,
+            },
+        )
         app.state.store.append_event(
             run.run_id,
             identity.tenant_id,
@@ -492,6 +542,8 @@ def create_app(
             identity.tenant_id,
             idempotency_key,
             DetectorJobInput(body.task, body.source, body.content),
+            parent_span_id=getattr(request.state, "span_id", None),
+            correlation_id=request.state.correlation_id,
         )
         response.headers["X-Correlation-ID"] = run.correlation_id
         if created:
@@ -500,7 +552,6 @@ def create_app(
                 extra={
                     "correlation_id": run.correlation_id,
                     "run_id": run.run_id,
-                    "tenant_id": identity.tenant_id,
                     "status": run.status.value,
                 },
             )

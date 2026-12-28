@@ -54,6 +54,7 @@ class DetectorJobInput:
 class _Job:
     run: StoredRun
     payload: DetectorJobInput
+    parent_span_id: str | None = None
     cancellation: asyncio.Event = field(default_factory=asyncio.Event)
 
 
@@ -118,7 +119,12 @@ class AsyncRunManager:
         ]
         self._started = True
 
-    async def detect_inline(self, text: str) -> DetectionResult:
+    async def detect_inline(
+        self,
+        text: str,
+        *,
+        correlation_id: str | None = None,
+    ) -> DetectionResult:
         assert self._loop is not None
         assert self._detector_slots is not None
         for attempt in range(self.detector_retries + 1):
@@ -136,24 +142,29 @@ class AsyncRunManager:
             except RuntimeError as exc:
                 self._detector_slots.release()
                 self.circuit.record_failure(permit)
+                self.metrics.detector_call("start_error", 0.0)
                 raise DetectorUnavailableError(
                     "Detector could not be started."
                 ) from exc
             self._attach_slot_release(future)
+            started = time.perf_counter()
             try:
-                result = await asyncio.wait_for(
-                    asyncio.shield(future),
-                    timeout=self.detector_timeout_seconds,
+                result = await self._await_detector(
+                    future,
+                    correlation_id,
                 )
                 if not isinstance(result, DetectionResult):
                     raise TypeError("Detector returned an invalid result.")
                 self.circuit.record_success(permit)
+                self.metrics.detector_call("success", time.perf_counter() - started)
                 return result
             except asyncio.TimeoutError as exc:
                 self.circuit.record_failure(permit)
+                self.metrics.detector_call("timeout", time.perf_counter() - started)
                 raise DetectorUnavailableError("Detector timed out.") from exc
             except Exception as exc:
                 self.circuit.record_failure(permit)
+                self.metrics.detector_call("error", time.perf_counter() - started)
                 if attempt >= self.detector_retries or self.circuit.state == "OPEN":
                     raise DetectorUnavailableError(
                         "Detector failed; security check was not completed."
@@ -192,6 +203,9 @@ class AsyncRunManager:
         tenant_id: str,
         idempotency_key: str,
         payload: DetectorJobInput,
+        *,
+        parent_span_id: str | None = None,
+        correlation_id: str | None = None,
     ) -> tuple[StoredRun, bool]:
         if not self._started:
             raise RuntimeError("Run manager is not started.")
@@ -213,10 +227,15 @@ class AsyncRunManager:
             source=payload.source,
             content=payload.content,
             prompt_version=self.prompt_version,
+            correlation_id=correlation_id,
         )
         if not created:
             return run, False
-        job = _Job(run=run, payload=payload)
+        job = _Job(
+            run=run,
+            payload=payload,
+            parent_span_id=parent_span_id,
+        )
         self._jobs[run.run_id] = job
         try:
             self.queue.put_nowait(job)
@@ -277,7 +296,11 @@ class AsyncRunManager:
                     self._finish(job, RunStatus.CANCELLED, error="CANCELLED_BY_CALLER")
                     continue
                 running = self.store.mark_running(job.run.run_id, job.run.tenant_id)
-                with trace_span("agent_run", running.correlation_id) as span:
+                with trace_span(
+                    "agent_run",
+                    running.correlation_id,
+                    parent_span_id=job.parent_span_id,
+                ) as span:
                     logger.info(
                         "Agent run started",
                         extra={
@@ -326,12 +349,11 @@ class AsyncRunManager:
                     )
                 raise
             except Exception as exc:
-                logger.exception(
+                logger.error(
                     "Run failed closed",
                     extra={
                         "correlation_id": job.run.correlation_id,
                         "run_id": job.run.run_id,
-                        "tenant_id": job.run.tenant_id,
                         "error_type": type(exc).__name__,
                     },
                 )
@@ -387,6 +409,7 @@ class AsyncRunManager:
             except RuntimeError:
                 self._detector_slots.release()
                 self.circuit.record_failure(permit)
+                self.metrics.detector_call("start_error", 0.0)
                 self.store.append_event(
                     job.run.run_id,
                     job.run.tenant_id,
@@ -407,9 +430,10 @@ class AsyncRunManager:
                         "attempt": str(attempt + 1),
                     },
                 )
-                result = await asyncio.wait_for(
-                    asyncio.shield(future),
-                    timeout=self.detector_timeout_seconds,
+                result = await self._await_detector(
+                    future,
+                    job.run.correlation_id,
+                    parent_span_id=str(span["span_id"]),
                 )
                 if not isinstance(result, DetectionResult):
                     raise TypeError("Detector returned an invalid result.")
@@ -424,9 +448,17 @@ class AsyncRunManager:
                     },
                 )
                 self.circuit.record_success(permit)
+                self.metrics.detector_call(
+                    "success",
+                    time.perf_counter() - started,
+                )
                 return result
             except asyncio.TimeoutError:
                 self.circuit.record_failure(permit)
+                self.metrics.detector_call(
+                    "timeout",
+                    time.perf_counter() - started,
+                )
                 self.store.append_event(
                     job.run.run_id,
                     job.run.tenant_id,
@@ -442,6 +474,10 @@ class AsyncRunManager:
                 return None
             except Exception as exc:
                 self.circuit.record_failure(permit)
+                self.metrics.detector_call(
+                    "error",
+                    time.perf_counter() - started,
+                )
                 self.store.append_event(
                     job.run.run_id,
                     job.run.tenant_id,
@@ -458,6 +494,28 @@ class AsyncRunManager:
             finally:
                 del future
         return None
+
+    async def _await_detector(
+        self,
+        future: asyncio.Future[DetectionResult],
+        correlation_id: str | None,
+        *,
+        parent_span_id: str | None = None,
+    ) -> DetectionResult:
+        if correlation_id is None:
+            return await asyncio.wait_for(
+                asyncio.shield(future),
+                timeout=self.detector_timeout_seconds,
+            )
+        with trace_span(
+            "detector_inference",
+            correlation_id,
+            parent_span_id=parent_span_id,
+        ):
+            return await asyncio.wait_for(
+                asyncio.shield(future),
+                timeout=self.detector_timeout_seconds,
+            )
 
     def _attach_slot_release(
         self, future: asyncio.Future[DetectionResult]

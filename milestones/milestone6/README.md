@@ -1,5 +1,7 @@
 # M6 — Async processing, backpressure, and resilience
 
+[入门中文笔记：Milestone 6 大白话学习笔记](./Milestone6_大白话学习笔记.md)。
+
 The local service uses a bounded `asyncio.Queue` and a fixed number of worker
 tasks. `queue_capacity` is the maximum number of waiting jobs; up to
 `worker_count` additional jobs may be executing. Therefore the in-process
@@ -47,6 +49,27 @@ detections return `BLOCK`. This keeps detector outage, timeout, malformed
 output, exhausted retries, and interrupted work from being interpreted as
 `BENIGN` or authorizing an action. Already queued work is drained through the
 same fail-closed path while the breaker is open.
+
+## Observability
+
+The service writes allowlisted JSON request/span logs and exposes
+process-local Prometheus metrics on the authenticated `/metrics` endpoint.
+HTTP request spans, async agent-run spans, nested detector-inference spans, and
+policy-decision spans share the correlation ID as the trace ID; span records
+include parent links, duration, outcome, and safe error type. Dynamic run IDs
+are normalized out of route labels. Log formatting omits tenant IDs, request
+payloads, prompts, retrieved content, bearer tokens, and tool arguments.
+Valid W3C `traceparent` headers propagate upstream trace identity and the
+asynchronous agent span links to its submitting HTTP span. Policy only
+authorizes or blocks synthetic actions; this service executes no tools, so it
+emits no external tool-execution span.
+
+Import the Grafana dashboard and follow the Prometheus setup and triage
+instructions in [the M6 observability runbook](./observability/RUNBOOK.md).
+The dashboard covers HTTP rate/5xx/p95, detector errors, queue pressure,
+circuit state, and run outcomes. These structured log spans are correlated
+within this service process; they are not an OTLP exporter or a production
+distributed tracing backend.
 
 ## Run locally
 

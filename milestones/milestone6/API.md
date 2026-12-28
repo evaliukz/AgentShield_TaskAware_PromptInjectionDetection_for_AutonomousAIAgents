@@ -35,6 +35,9 @@ service bound to localhost for this synthetic prototype.
 - `X-Correlation-ID` is returned on each response. If omitted or malformed,
   the service generates a UUID. Asynchronous run submissions return the
   persisted run correlation ID in both the response body and response header.
+- A valid W3C `traceparent` header is accepted for upstream trace context and
+  returned with a new server span ID. For async submissions, the run uses the
+  trace ID as its correlation ID and links its agent span to the HTTP span.
 - `Idempotency-Key` is required on `POST /v1/runs`; it is scoped to the
   authenticated tenant. Repeating a key with the same request returns the
   original run; using it for different content returns `409`.
@@ -58,7 +61,7 @@ service bound to localhost for this synthetic prototype.
 | `POST /v1/runs/{run_id}/cancel` | same tenant | `200 CancelResponse` | Request cancellation of queued or running work. |
 | `GET /health/live` | public | `200 {"status":"ok"}` | Process liveness. |
 | `GET /health/ready` | public | `200 HealthResponse` | Worker readiness and current bounded-queue depth. |
-| `GET /metrics` | `service-operator` | Prometheus text | Process-local counters and bounded latency histograms. |
+| `GET /metrics` | `service-operator` | Prometheus text | Process-local HTTP/detector counters and histograms, queue/worker gauges, and detector circuit state. |
 
 ### Detection input
 
@@ -111,14 +114,15 @@ detector call cannot be forcibly stopped.
 ## Service boundaries
 
 - `src/api.py`: HTTP validation, authentication dependency, route-level RBAC,
-  error mapping, OpenAPI contract, correlation IDs.
+  error mapping, OpenAPI contract, correlation IDs, and HTTP/policy spans.
 - `src/worker.py`: bounded async queue, worker lifecycle, detector timeout,
   bounded retry, circuit breaker, and fail-closed terminal status.
 - `src/store.py`: single-host SQLite run/idempotency/audit persistence.
 - `src/auth.py`: maps configured opaque tokens to server-side identities. Set
   `AGENTSHIELD_API_TOKENS` outside source control; never put real tokens in
   README examples or tests.
-- `src/observability.py`: structured logs and process-local Prometheus metrics.
+- `src/observability.py`: allowlisted JSON span logs, correlation/parent-span
+  links, normalized routes, and process-local Prometheus metrics.
 
 The default development token mapping is not supplied. Configure
 `AGENTSHIELD_API_TOKENS` with JSON of the form
@@ -130,4 +134,7 @@ This contract does not claim production readiness. Token authentication,
 rate limits, metrics, queue state, and SQLite storage are process/local-demo
 controls. Use a vetted identity provider, distributed rate limiting, durable
 multi-worker queue, PostgreSQL tenant isolation, TLS termination, secret
-management, and operational controls before deployment.
+management, centralized log/trace retention, an OTLP tracing exporter, and
+operational controls before deployment. See
+[`observability/RUNBOOK.md`](./observability/RUNBOOK.md) for dashboard setup
+and triage guidance.

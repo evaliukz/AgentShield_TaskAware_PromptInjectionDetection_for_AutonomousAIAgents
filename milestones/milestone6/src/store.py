@@ -169,6 +169,7 @@ class SQLiteServiceStore:
         source: str,
         content: str,
         prompt_version: str,
+        correlation_id: str | None = None,
     ) -> tuple[StoredRun, bool]:
         digest = self.request_hash(task, source, content)
         now = _utc_now()
@@ -189,7 +190,11 @@ class SQLiteServiceStore:
                 return self._to_run(row), False
 
             run_id = str(uuid.uuid4())
-            correlation_id = str(uuid.uuid4())
+            run_correlation_id = correlation_id or str(uuid.uuid4())
+            try:
+                run_correlation_id = str(uuid.UUID(run_correlation_id))
+            except ValueError as exc:
+                raise ValueError("Correlation ID must be a UUID.") from exc
             connection.execute(
                 """
                 INSERT INTO service_runs (
@@ -199,7 +204,7 @@ class SQLiteServiceStore:
                 """,
                 (
                     run_id,
-                    correlation_id,
+                    run_correlation_id,
                     tenant_id,
                     idempotency_key,
                     digest,

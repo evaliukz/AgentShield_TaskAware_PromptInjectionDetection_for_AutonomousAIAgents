@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import json
+import logging
 import time
 import threading
+from io import StringIO
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -12,6 +15,13 @@ from milestones.milestone6.src.api import create_app
 from milestones.milestone6.src.auth import BearerTokenAuthenticator, TokenRecord
 from milestones.milestone6.src.controls import CircuitBreaker
 from milestones.milestone6.src.models import RunStatus
+from milestones.milestone6.src.observability import (
+    JsonLogFormatter,
+    ServiceMetrics,
+    parse_traceparent,
+    safe_route,
+    trace_span,
+)
 from milestones.milestone6.src.store import SQLiteServiceStore
 
 ANALYST_TOKEN = "analyst-secret-token-value-that-is-long-enough"
@@ -154,6 +164,121 @@ def test_openapi_publishes_versioned_contract_and_bearer_security(
         if path.startswith("/v1/")
         for operation in methods.values()
     )
+
+
+def test_observability_metrics_are_cumulative_and_route_labels_bounded() -> None:
+    metrics = ServiceMetrics()
+    metrics.request("GET", "/v1/runs/secret-run-id/trace", 200, 0.02)
+    metrics.request("POST", "/other/secret-path", 503, 6.0)
+    metrics.detector_call("timeout", 0.5)
+    rendered = metrics.render_prometheus(
+        queue_depth=3,
+        worker_count=2,
+        circuit_state="HALF_OPEN",
+    )
+
+    assert safe_route("/v1/runs/secret-run-id/trace") == "/v1/runs/{run_id}/trace"
+    assert 'route="/v1/runs/{run_id}/trace",status="200"' in rendered
+    assert 'route="/other",status="503"' in rendered
+    assert 'le="0.025"} 1' in rendered
+    assert 'le="+Inf"} 1' in rendered
+    assert 'outcome="timeout"} 1' in rendered
+    assert "agentshield_queue_depth 3" in rendered
+    assert "agentshield_circuit_half_open 1" in rendered
+    assert "secret-run-id" not in rendered
+    assert "secret-path" not in rendered
+
+
+def test_trace_spans_share_trace_id_and_link_parent_without_sensitive_fields() -> None:
+    output = StringIO()
+    handler = logging.StreamHandler(output)
+    handler.setFormatter(JsonLogFormatter())
+    trace_logger = logging.getLogger("agentshield.trace")
+    trace_logger.addHandler(handler)
+    previous_level = trace_logger.level
+    trace_logger.setLevel(logging.INFO)
+    try:
+        with trace_span("http_request", "11111111-1111-4111-8111-111111111111") as root:
+            with trace_span(
+                "agent_run",
+                "11111111-1111-4111-8111-111111111111",
+            ) as child:
+                record = logging.LogRecord(
+                    "agentshield.trace",
+                    logging.INFO,
+                    __file__,
+                    1,
+                    "safe span event",
+                    (),
+                    None,
+                )
+                record.correlation_id = "11111111-1111-4111-8111-111111111111"
+                record.tenant_id = "private-tenant"
+                record.content = "PRIVATE-PROMPT"
+                record.authorization = "Bearer private-token"
+                output.write(JsonLogFormatter().format(record) + "\n")
+    finally:
+        trace_logger.removeHandler(handler)
+        trace_logger.setLevel(previous_level)
+
+    payloads = [json.loads(line) for line in output.getvalue().splitlines()]
+    span_payloads = [item for item in payloads if item.get("span_name")]
+    assert len(span_payloads) == 2
+    by_name = {item["span_name"]: item for item in span_payloads}
+    assert by_name["http_request"]["trace_id"] == by_name["agent_run"]["trace_id"]
+    assert by_name["agent_run"]["parent_span_id"] == by_name["http_request"]["span_id"]
+    serialized = output.getvalue()
+    assert "PRIVATE-PROMPT" not in serialized
+    assert "private-token" not in serialized
+    assert "private-tenant" not in serialized
+
+
+def test_http_traceparent_propagates_into_response_and_run(
+    tmp_path: Path,
+    capsys,
+) -> None:
+    app = create_app(
+        database_path=tmp_path / "traceparent.sqlite3",
+        authenticator=TOKENS,
+    )
+    trace_id = "1234567890abcdef1234567890abcdef"
+    remote_span_id = "abcdef0123456789"
+    traceparent = f"00-{trace_id}-{remote_span_id}-01"
+    with TestClient(app) as client:
+        accepted = client.post(
+            "/v1/runs",
+            headers={
+                **_headers(idempotency_key="distributed-trace"),
+                "traceparent": traceparent,
+            },
+            json=_body("PRIVATE-PROMPT-MUST-NOT-BE-LOGGED"),
+        )
+        assert accepted.status_code == 202
+        correlation_id = accepted.json()["correlation_id"]
+        response_context = parse_traceparent(accepted.headers["traceparent"])
+        assert response_context is not None
+        assert response_context[0] == trace_id
+        assert response_context[1] != remote_span_id
+        assert correlation_id.replace("-", "") == trace_id
+        result = _wait_for_terminal(client, accepted.json()["run_id"])
+        assert result["status"] == "COMPLETED"
+    logged = capsys.readouterr().err
+    records = [
+        json.loads(line)
+        for line in logged.splitlines()
+        if line.startswith("{") and '"span_name"' in line
+    ]
+    trace_spans = [
+        record for record in records if record["trace_id"] == trace_id
+    ]
+    by_name = {record["span_name"]: record for record in trace_spans}
+    assert by_name["agent_run"]["parent_span_id"] == by_name[
+        "http_post_/v1/runs"
+    ]["span_id"]
+    assert by_name["detector_inference"]["parent_span_id"] == by_name[
+        "agent_run"
+    ]["span_id"]
+    assert "PRIVATE-PROMPT-MUST-NOT-BE-LOGGED" not in logged
 
 
 def test_idempotency_replays_same_run_and_rejects_changed_input(tmp_path: Path) -> None:
@@ -746,8 +871,15 @@ def test_rate_limit_and_metrics_are_bounded_and_protected(tmp_path: Path) -> Non
     with TestClient(operator_app) as client:
         metrics_response = client.get("/metrics", headers=_headers())
         assert metrics_response.status_code == 200
+        metrics_response = client.get("/metrics", headers=_headers())
+        assert metrics_response.status_code == 200
         assert "agentshield_http_requests_total" in metrics_response.text
         assert "agentshield_http_request_duration_seconds" in metrics_response.text
+        assert "agentshield_detector_calls_total" in metrics_response.text
+        assert "agentshield_detector_duration_seconds" in metrics_response.text
+        assert "agentshield_queue_depth" in metrics_response.text
+        assert "agentshield_circuit_open" in metrics_response.text
+        assert 'status="200"' in metrics_response.text
 
 
 def test_interrupted_persisted_jobs_are_recovered_fail_closed(tmp_path: Path) -> None:

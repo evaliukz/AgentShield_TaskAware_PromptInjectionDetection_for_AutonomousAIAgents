@@ -1,5 +1,7 @@
 # Milestone 5 — Context, Database & RAG
 
+[入门中文笔记：Milestone 5 大白话学习笔记](./Milestone5_大白话学习笔记.md)。
+
 M5 adds a local, synthetic context-backed pipeline on top of the M4 runtime.
 It demonstrates tenant-scoped persistence, versioned security knowledge,
 permission-filtered retrieval, and an explicit task/source/untrusted-content
