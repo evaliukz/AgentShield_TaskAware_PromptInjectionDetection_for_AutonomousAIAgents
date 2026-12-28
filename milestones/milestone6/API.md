@@ -100,9 +100,13 @@ returned status URL until a terminal status:
 `COMPLETED`, `NEEDS_REVIEW`, `FAILED_CLOSED`, or `CANCELLED`.
 
 Detector timeouts, exhausted retries, open circuit, malformed detector output,
-or worker interruption fail closed. `FAILED_CLOSED` never means benign and
-must not authorize an action. Cancellation is cooperative; an in-flight
-synchronous detector call cannot be forcibly stopped.
+or worker interruption fail closed. The circuit breaker permits only one
+half-open recovery probe at a time. Inline detection responds with a sanitized
+`503 SECURITY_CHECK_UNAVAILABLE` while the detector is unavailable; async runs
+finish as `FAILED_CLOSED` with detection `UNAVAILABLE`, and policy decisions
+for those runs return `BLOCK`. `FAILED_CLOSED` never means benign and must not
+authorize an action. Cancellation is cooperative; an in-flight synchronous
+detector call cannot be forcibly stopped.
 
 ## Service boundaries
 

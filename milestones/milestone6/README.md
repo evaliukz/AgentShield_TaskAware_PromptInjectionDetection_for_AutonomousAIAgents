@@ -1,4 +1,4 @@
-# M6 — Async processing and backpressure
+# M6 — Async processing, backpressure, and resilience
 
 The local service uses a bounded `asyncio.Queue` and a fixed number of worker
 tasks. `queue_capacity` is the maximum number of waiting jobs; up to
@@ -31,6 +31,22 @@ server-side tenant identity, not a client-provided tenant field.
   `FAILED_CLOSED/WORKER_INTERRUPTED`; this local queue is not a distributed
   durable broker and does not replay work automatically.
 - Shutdown cancels pending queued jobs and marks in-flight jobs fail-closed.
+
+## Resilience controls and safe degradation
+
+The detector circuit breaker opens after three consecutive failures and holds
+for 15 seconds by default. It then enters `HALF_OPEN` and permits only one
+recovery probe at a time; concurrent requests fail fast until that probe
+succeeds or reopens the circuit. Results from requests started before a state
+transition cannot incorrectly close a newer open circuit.
+
+There is deliberately no "allow on error" detector fallback. Inline detection
+returns a sanitized `503 SECURITY_CHECK_UNAVAILABLE`; asynchronous runs finish
+as `FAILED_CLOSED` with `UNAVAILABLE`; policy decisions for unavailable
+detections return `BLOCK`. This keeps detector outage, timeout, malformed
+output, exhausted retries, and interrupted work from being interpreted as
+`BENIGN` or authorizing an action. Already queued work is drained through the
+same fail-closed path while the breaker is open.
 
 ## Run locally
 
@@ -66,6 +82,7 @@ pytest milestones/milestone6/tests/test_service.py -q
 
 Tests verify queue capacity, fixed worker concurrency, tenant rate limits,
 transient retry bounds, queued and running cancellation, idempotent submission,
-and fail-closed recovery. The in-memory queue, rate limiter, circuit breaker,
-and worker pool are process-local. Do not run multiple service processes
-against the same SQLite file as a production queue.
+single-probe circuit recovery, stale-result handling, and fail-closed recovery.
+The in-memory queue, rate limiter, circuit breaker, and worker pool are
+process-local. Do not run multiple service processes against the same SQLite
+file as a production queue.

@@ -10,6 +10,7 @@ from milestones.milestone4.src.detector import MarkerDemoDetector
 from milestones.milestone4.src.types import DetectionLabel, DetectionResult
 from milestones.milestone6.src.api import create_app
 from milestones.milestone6.src.auth import BearerTokenAuthenticator, TokenRecord
+from milestones.milestone6.src.controls import CircuitBreaker
 from milestones.milestone6.src.models import RunStatus
 from milestones.milestone6.src.store import SQLiteServiceStore
 
@@ -327,6 +328,125 @@ def test_detector_failure_fails_closed_and_does_not_leak_content(tmp_path: Path)
         assert result["status"] == "FAILED_CLOSED"
         assert result["detection"] == "UNAVAILABLE"
         assert result["error_code"] == "SECURITY_CHECK_UNAVAILABLE"
+        policy = client.post(
+            "/v1/policy/decisions",
+            headers=_headers(),
+            json={
+                "run_id": result["run_id"],
+                "action": "disable_account",
+                "account_id": "synthetic-account-001",
+                "request_approval": False,
+            },
+        )
+        assert policy.status_code == 200
+        assert policy.json()["outcome"] == "BLOCK"
+        assert policy.json()["reason_code"] == "SECURITY_CHECK_UNAVAILABLE"
+
+
+def test_circuit_breaker_allows_only_one_half_open_probe() -> None:
+    now = [100.0]
+    breaker = CircuitBreaker(
+        failure_threshold=1,
+        reset_seconds=10.0,
+        clock=lambda: now[0],
+    )
+    stale_permit = breaker.try_acquire()
+    failed_permit = breaker.try_acquire()
+    assert stale_permit is not None
+    assert failed_permit is not None
+
+    breaker.record_failure(failed_permit)
+    breaker.record_success(stale_permit)
+    assert breaker.state == "OPEN"
+    assert breaker.try_acquire() is None
+
+    now[0] += 10.0
+    probe = breaker.try_acquire()
+    assert probe is not None
+    assert breaker.state == "HALF_OPEN"
+    assert breaker.try_acquire() is None
+
+    breaker.record_success(probe)
+    assert breaker.state == "CLOSED"
+    assert breaker.try_acquire() is not None
+
+
+def test_open_circuit_degrades_to_fail_closed_and_policy_block(tmp_path: Path) -> None:
+    app = create_app(
+        database_path=tmp_path / "circuit-open.sqlite3",
+        authenticator=TOKENS,
+    )
+    with TestClient(app) as client:
+        breaker = app.state.manager.circuit
+        for _ in range(breaker.failure_threshold):
+            permit = breaker.try_acquire()
+            assert permit is not None
+            breaker.record_failure(permit)
+
+        inline = client.post("/v1/detections", headers=_headers(), json=_body())
+        assert inline.status_code == 503
+        assert inline.json()["code"] == "SECURITY_CHECK_UNAVAILABLE"
+
+        accepted = client.post(
+            "/v1/runs",
+            headers=_headers(idempotency_key="circuit-open"),
+            json=_body(),
+        )
+        result = _wait_for_terminal(client, accepted.json()["run_id"])
+        assert result["status"] == "FAILED_CLOSED"
+        assert result["detection"] == "UNAVAILABLE"
+
+        policy = client.post(
+            "/v1/policy/decisions",
+            headers=_headers(),
+            json={
+                "run_id": result["run_id"],
+                "action": "disable_account",
+                "account_id": "synthetic-account-001",
+            },
+        )
+        assert policy.status_code == 200
+        assert policy.json()["outcome"] == "BLOCK"
+
+
+def test_detector_timeout_is_not_retried_and_fails_closed(tmp_path: Path) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    calls = 0
+
+    class SlowDetector:
+        name = "timeout-injection"
+
+        def predict(self, text: str) -> DetectionResult:
+            nonlocal calls
+            calls += 1
+            entered.set()
+            release.wait(timeout=2)
+            return MarkerDemoDetector().predict(text)
+
+    app = create_app(
+        database_path=tmp_path / "timeout-injection.sqlite3",
+        detector=SlowDetector(),
+        authenticator=TOKENS,
+        detector_timeout_seconds=0.05,
+        detector_retries=2,
+    )
+    with TestClient(app) as client:
+        try:
+            accepted = client.post(
+                "/v1/runs",
+                headers=_headers(idempotency_key="timeout-injection"),
+                json=_body(),
+            )
+            assert accepted.status_code == 202
+            assert entered.wait(timeout=1)
+            result = _wait_for_terminal(client, accepted.json()["run_id"])
+            assert result["status"] == "FAILED_CLOSED"
+            assert result["detection"] == "UNAVAILABLE"
+            assert result["error_code"] == "SECURITY_CHECK_UNAVAILABLE"
+            assert calls == 1
+        finally:
+            release.set()
 
 
 def test_queue_backpressure_rejects_without_creating_unqueued_run(

@@ -5,6 +5,7 @@ import threading
 from collections import deque
 from dataclasses import dataclass
 from math import isfinite
+from typing import Callable
 
 
 class RateLimitExceeded(Exception):
@@ -42,27 +43,97 @@ class TenantRateLimiter:
             requests.append(now)
 
 
-@dataclass
+@dataclass(frozen=True)
+class CircuitPermit:
+    generation: int
+
+
 class CircuitBreaker:
-    failure_threshold: int = 3
-    reset_seconds: float = 15.0
-    consecutive_failures: int = 0
-    opened_at: float | None = None
+    """Thread-safe breaker with one recovery probe and stale-result protection."""
 
-    def is_open(self) -> bool:
-        if self.opened_at is None:
-            return False
-        if time.monotonic() - self.opened_at >= self.reset_seconds:
-            self.opened_at = None
-            self.consecutive_failures = 0
-            return False
-        return True
+    def __init__(
+        self,
+        failure_threshold: int = 3,
+        reset_seconds: float = 15.0,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if (
+            isinstance(failure_threshold, bool)
+            or not isinstance(failure_threshold, int)
+            or failure_threshold < 1
+            or isinstance(reset_seconds, bool)
+            or not isfinite(reset_seconds)
+            or reset_seconds <= 0
+        ):
+            raise ValueError("Circuit threshold and reset duration must be positive.")
+        self.failure_threshold = failure_threshold
+        self.reset_seconds = reset_seconds
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._state = "CLOSED"
+        self._consecutive_failures = 0
+        self._opened_at: float | None = None
+        self._probe_in_flight = False
+        self._generation = 0
 
-    def record_success(self) -> None:
-        self.consecutive_failures = 0
-        self.opened_at = None
+    @property
+    def state(self) -> str:
+        with self._lock:
+            self._refresh_open_state()
+            return self._state
 
-    def record_failure(self) -> None:
-        self.consecutive_failures += 1
-        if self.consecutive_failures >= self.failure_threshold:
-            self.opened_at = time.monotonic()
+    def try_acquire(self) -> CircuitPermit | None:
+        with self._lock:
+            self._refresh_open_state()
+            if self._state == "OPEN":
+                return None
+            if self._state == "HALF_OPEN":
+                if self._probe_in_flight:
+                    return None
+                self._probe_in_flight = True
+            return CircuitPermit(self._generation)
+
+    def record_success(self, permit: CircuitPermit) -> None:
+        with self._lock:
+            if permit.generation != self._generation:
+                return
+            if self._state == "CLOSED":
+                self._consecutive_failures = 0
+                return
+            if self._state != "HALF_OPEN":
+                return
+            self._state = "CLOSED"
+            self._consecutive_failures = 0
+            self._opened_at = None
+            self._probe_in_flight = False
+            self._generation += 1
+
+    def record_failure(self, permit: CircuitPermit) -> None:
+        with self._lock:
+            if permit.generation != self._generation:
+                return
+            if self._state == "HALF_OPEN":
+                self._open()
+                return
+            if self._state != "CLOSED":
+                return
+            self._consecutive_failures += 1
+            if self._consecutive_failures >= self.failure_threshold:
+                self._open()
+
+    def _refresh_open_state(self) -> None:
+        if (
+            self._state == "OPEN"
+            and self._opened_at is not None
+            and self._clock() - self._opened_at >= self.reset_seconds
+        ):
+            self._state = "HALF_OPEN"
+            self._probe_in_flight = False
+            self._generation += 1
+
+    def _open(self) -> None:
+        self._state = "OPEN"
+        self._opened_at = self._clock()
+        self._probe_in_flight = False
+        self._generation += 1

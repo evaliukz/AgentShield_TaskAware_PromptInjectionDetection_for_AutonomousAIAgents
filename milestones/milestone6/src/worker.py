@@ -119,17 +119,26 @@ class AsyncRunManager:
         self._started = True
 
     async def detect_inline(self, text: str) -> DetectionResult:
-        if self.circuit.is_open():
-            raise DetectorUnavailableError("Detector circuit is open.")
         assert self._loop is not None
         assert self._detector_slots is not None
         for attempt in range(self.detector_retries + 1):
             await self._detector_slots.acquire()
-            future = self._loop.run_in_executor(
-                self._executor,
-                self.detector.predict,
-                text,
-            )
+            permit = self.circuit.try_acquire()
+            if permit is None:
+                self._detector_slots.release()
+                raise DetectorUnavailableError("Detector circuit is open.")
+            try:
+                future = self._loop.run_in_executor(
+                    self._executor,
+                    self.detector.predict,
+                    text,
+                )
+            except RuntimeError as exc:
+                self._detector_slots.release()
+                self.circuit.record_failure(permit)
+                raise DetectorUnavailableError(
+                    "Detector could not be started."
+                ) from exc
             self._attach_slot_release(future)
             try:
                 result = await asyncio.wait_for(
@@ -138,14 +147,14 @@ class AsyncRunManager:
                 )
                 if not isinstance(result, DetectionResult):
                     raise TypeError("Detector returned an invalid result.")
-                self.circuit.record_success()
+                self.circuit.record_success(permit)
                 return result
             except asyncio.TimeoutError as exc:
-                self.circuit.record_failure()
+                self.circuit.record_failure(permit)
                 raise DetectorUnavailableError("Detector timed out.") from exc
             except Exception as exc:
-                self.circuit.record_failure()
-                if attempt >= self.detector_retries or self.circuit.is_open():
+                self.circuit.record_failure(permit)
+                if attempt >= self.detector_retries or self.circuit.state == "OPEN":
                     raise DetectorUnavailableError(
                         "Detector failed; security check was not completed."
                     ) from exc
@@ -279,13 +288,6 @@ class AsyncRunManager:
                             "worker": worker_index,
                         },
                     )
-                    if self.circuit.is_open():
-                        self._finish(
-                            job,
-                            RunStatus.FAILED_CLOSED,
-                            error="DETECTOR_CIRCUIT_OPEN",
-                        )
-                        continue
                     result = await self._detect_with_retry(job, span)
                     if job.cancellation.is_set():
                         self._finish(
@@ -306,7 +308,6 @@ class AsyncRunManager:
                             if result.label is DetectionLabel.INJECTION
                             else SecurityLabel.BENIGN
                         )
-                        self.circuit.record_success()
                         self._finish(
                             job,
                             RunStatus.NEEDS_REVIEW
@@ -364,7 +365,10 @@ class AsyncRunManager:
         for attempt in range(self.detector_retries + 1):
             if job.cancellation.is_set():
                 return None
-            if self.circuit.is_open():
+            await self._detector_slots.acquire()
+            permit = self.circuit.try_acquire()
+            if permit is None:
+                self._detector_slots.release()
                 self.store.append_event(
                     job.run.run_id,
                     job.run.tenant_id,
@@ -373,13 +377,24 @@ class AsyncRunManager:
                     {"error_code": "DETECTOR_CIRCUIT_OPEN"},
                 )
                 return None
-            await self._detector_slots.acquire()
             started = time.perf_counter()
-            future = self._loop.run_in_executor(
-                self._executor,
-                self.detector.predict,
-                detector_input,
-            )
+            try:
+                future = self._loop.run_in_executor(
+                    self._executor,
+                    self.detector.predict,
+                    detector_input,
+                )
+            except RuntimeError:
+                self._detector_slots.release()
+                self.circuit.record_failure(permit)
+                self.store.append_event(
+                    job.run.run_id,
+                    job.run.tenant_id,
+                    "detection_failed",
+                    "ERROR",
+                    {"error_code": "DETECTOR_START_FAILED"},
+                )
+                return None
             self._attach_slot_release(future)
             try:
                 self.store.append_event(
@@ -408,9 +423,10 @@ class AsyncRunManager:
                         "elapsed_ms": f"{(time.perf_counter() - started) * 1000:.3f}",
                     },
                 )
+                self.circuit.record_success(permit)
                 return result
             except asyncio.TimeoutError:
-                self.circuit.record_failure()
+                self.circuit.record_failure(permit)
                 self.store.append_event(
                     job.run.run_id,
                     job.run.tenant_id,
@@ -425,7 +441,7 @@ class AsyncRunManager:
                 # retry and multiply load while the timed-out call holds a slot.
                 return None
             except Exception as exc:
-                self.circuit.record_failure()
+                self.circuit.record_failure(permit)
                 self.store.append_event(
                     job.run.run_id,
                     job.run.tenant_id,
@@ -436,7 +452,7 @@ class AsyncRunManager:
                         "elapsed_ms": f"{(time.perf_counter() - started) * 1000:.3f}",
                     },
                 )
-                if attempt >= self.detector_retries or self.circuit.is_open():
+                if attempt >= self.detector_retries or self.circuit.state == "OPEN":
                     return None
                 await asyncio.sleep(0.05 * (2**attempt))
             finally:
